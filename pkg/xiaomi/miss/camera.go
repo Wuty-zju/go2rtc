@@ -247,7 +247,8 @@ func (c *camera) receive(p *Packet, audioTS *uint32) {
 		}
 		if video && delivered {
 			if !l.recovery.IsZero() && p.Timestamp > l.last {
-				if c.lenses[1-i].playable && key {
+				peer := &c.lenses[1-i]
+				if key && (peer.playable || peer.retry || len(peer.views) == 0) {
 					l.recovery = time.Time{}
 				} else {
 					l.recovery = now.Add(10 * time.Second)
