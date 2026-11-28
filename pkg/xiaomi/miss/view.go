@@ -108,19 +108,17 @@ func (v *view) detach(err error) {
 	if v.timer != nil {
 		v.timer.Stop()
 	}
-	continuous, waiting := false, false
 	for x := range l.views {
-		continuous = continuous || x.first
-		waiting = waiting || x.Medias == nil || (x.running && x.video && !x.first)
-	}
-	if !continuous {
-		l.last = 0
-		l.rewound, l.guarded = false, false
-		l.recovery = time.Time{}
-		if err != io.EOF && !waiting {
-			l.playable = false
-			l.retry = true
+		if x.first {
+			return
 		}
+	}
+	l.last = 0
+	l.rewound, l.guarded = false, false
+	l.recovery = time.Time{}
+	if err != io.EOF && !l.waitingForVideo() {
+		l.playable = false
+		l.retry = true
 	}
 
 	if len(l.views) == 0 && len(c.lenses[1-v.index].views) == 0 {

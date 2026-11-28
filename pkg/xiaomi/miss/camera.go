@@ -247,8 +247,7 @@ func (c *camera) receive(p *Packet, audioTS *uint32) {
 		}
 		if video && delivered {
 			if !l.recovery.IsZero() && p.Timestamp > l.last {
-				peer := &c.lenses[1-i]
-				if key && (peer.playable || peer.retry || len(peer.views) == 0) {
+				if key && !c.lenses[1-i].waitingForVideo() {
 					l.recovery = time.Time{}
 				} else {
 					l.recovery = now.Add(10 * time.Second)
@@ -277,6 +276,16 @@ func (p *Packet) lensCodec(avcc []byte) *core.Codec {
 		}
 	}
 	return codec
+}
+
+// A pending probe still needs the video description before it can select tracks.
+func (l *lens) waitingForVideo() bool {
+	for v := range l.views {
+		if v.Medias == nil || (v.running && v.video && !v.first) {
+			return true
+		}
+	}
+	return false
 }
 
 // The other lens' keyframe cannot mark the end of an older queued GOP on this lens.
