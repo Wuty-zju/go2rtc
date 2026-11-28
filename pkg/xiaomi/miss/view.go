@@ -1,0 +1,272 @@
+package miss
+
+import (
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"io"
+	"sync"
+	"time"
+
+	"github.com/AlexxIT/go2rtc/pkg/core"
+)
+
+type view struct {
+	core.Connection
+	camera         *camera
+	index          int
+	done           chan struct{}
+	err            error
+	video          bool
+	running, first bool
+	timer          *time.Timer
+	input          *core.Sender
+}
+
+func (v *view) probe(ready <-chan struct{}) (core.Producer, error) {
+	c := v.camera
+	if ready != nil {
+		select {
+		case <-ready:
+		case <-c.done:
+			return nil, c.err
+		case <-time.After(15 * time.Second):
+			err := errors.New("xiaomi: lens probe timed out")
+			v.stop(err)
+			return nil, err
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.err != nil {
+		return nil, c.err
+	}
+	v.Medias = mediaTracks(c.lenses[v.index].codec, c.audio)
+	return v, nil
+}
+
+func (v *view) MarshalJSON() ([]byte, error) {
+	v.camera.mu.Lock()
+	defer v.camera.mu.Unlock()
+	return json.Marshal(&v.Connection)
+}
+
+func (v *view) GetTrack(m *core.Media, codec *core.Codec) (*core.Receiver, error) {
+	c := v.camera
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if v.err != nil {
+		return nil, v.err
+	}
+	r, err := v.Connection.GetTrack(m, codec)
+	if m.Kind == core.KindVideo {
+		v.video = true
+		v.awaitPicture()
+	}
+	return r, err
+}
+
+func (v *view) Start() error {
+	c := v.camera
+	c.mu.Lock()
+	v.running = true
+	v.awaitPicture()
+	c.mu.Unlock()
+	select {
+	case <-v.done:
+		return v.err
+	case <-c.done:
+		return c.err
+	}
+}
+
+// Describing a source or attaching only its audio does not require a video picture.
+func (v *view) awaitPicture() {
+	if !v.video || !v.running || v.first || v.timer != nil || v.err != nil {
+		return
+	}
+	v.timer = time.AfterFunc(15*time.Second, func() {
+		c := v.camera
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if !v.first && c.err == nil {
+			v.detach(errors.New("xiaomi: timed out waiting for lens keyframe"))
+		}
+	})
+}
+
+// Leave receiver nodes alive until streams has moved their children on reconnect.
+func (v *view) detach(err error) {
+	if v.err != nil {
+		return
+	}
+	c := v.camera
+	v.err = err
+	l := &c.lenses[v.index]
+	delete(l.views, v)
+	close(v.done)
+	if v.timer != nil {
+		v.timer.Stop()
+	}
+	continuous, waiting := false, false
+	for x := range l.views {
+		continuous = continuous || x.first
+		waiting = waiting || x.Medias == nil || (x.running && x.video && !x.first)
+	}
+	if !continuous {
+		l.last = 0
+		l.rewound, l.guarded = false, false
+		l.recovery = time.Time{}
+		if err != io.EOF && !waiting {
+			l.playable = false
+			l.retry = true
+		}
+	}
+
+	if len(l.views) == 0 && len(c.lenses[1-v.index].views) == 0 {
+		c.retire(err, true)
+	}
+}
+
+func (v *view) Stop() error { v.stop(io.EOF); return nil }
+
+func (v *view) stop(reason error) {
+	c := v.camera
+	c.mu.Lock()
+	v.detach(reason)
+	v.input = nil
+	_ = v.Connection.Stop()
+	retiring := c.err != nil
+	c.mu.Unlock()
+	if retiring {
+		<-c.done
+	} else if c.speaker.TryLock() {
+		if c.speaker.owner == v {
+			c.releaseSpeaker()
+		}
+		c.speaker.Unlock()
+	}
+}
+
+type speaker struct {
+	sync.Mutex // a blocked audio write must never hold the media lock
+	owner      *view
+	timer      *time.Timer
+	last       time.Time
+}
+
+func (v *view) AddTrack(m *core.Media, _ *core.Codec, track *core.Receiver) error {
+	c := v.camera
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if v.err != nil {
+		return v.err
+	}
+	if v.input != nil {
+		if !c.speaker.TryLock() {
+			return errors.New("xiaomi: speaker busy")
+		}
+		active := c.speaker.owner == v
+		c.speaker.Unlock()
+		if active {
+			return errors.New("xiaomi: speaker busy")
+		}
+		v.input.Close()
+	}
+	var s *core.Sender
+	s = c.client.speakerSender(m, track, func(codec uint32, data []byte) { v.write(s, codec, data) })
+	v.input = s
+	v.Senders = []*core.Sender{s}
+	s.HandleRTP(track)
+	return nil
+}
+
+func (v *view) write(s *core.Sender, codec uint32, b []byte) {
+	if len(b) == 0 {
+		return
+	}
+	c := v.camera
+	sp := &c.speaker
+	sp.Lock()
+	defer sp.Unlock()
+	c.mu.Lock()
+	live := c.err == nil && v.err == nil && v.input == s
+	abandoned := sp.owner != nil && sp.owner.err != nil
+	c.mu.Unlock()
+	if !live {
+		return
+	}
+	if abandoned {
+		c.releaseSpeaker()
+	}
+	if sp.owner != nil && sp.owner != v {
+		return
+	}
+	if sp.owner == nil {
+		if c.client.StartSpeaker() != nil {
+			return
+		}
+		sp.owner = v
+	}
+	err := c.client.WriteAudio(codec, b)
+	c.mu.Lock()
+	dead := c.err != nil
+	if err == nil {
+		v.Send += len(b)
+	}
+	c.mu.Unlock()
+	if dead {
+		return
+	}
+	if err != nil {
+		c.releaseSpeaker()
+		return
+	}
+	sp.last = time.Now()
+	if sp.timer == nil {
+		sp.timer = time.AfterFunc(time.Second, func() {
+			sp.Lock()
+			defer sp.Unlock()
+			c.mu.Lock()
+			dead := c.err != nil
+			c.mu.Unlock()
+			if !dead && sp.owner != nil && time.Since(sp.last) >= time.Second {
+				c.releaseSpeaker()
+			}
+		})
+	} else {
+		sp.timer.Reset(time.Second)
+	}
+}
+
+func (c *camera) releaseSpeaker() {
+	sp := &c.speaker
+	if sp.timer != nil {
+		sp.timer.Stop()
+	}
+	sp.owner = nil
+	_ = c.client.WriteCommand(binary.BigEndian.AppendUint32(nil, cmdSpeakerStop))
+}
+
+func (v *view) deliver(name string, p *core.Packet, video, key bool) bool {
+	if !v.running {
+		return false
+	}
+	for _, r := range v.Receivers {
+		if r.Codec.Name != name {
+			continue
+		}
+		if video && !v.first {
+			if !key {
+				return false
+			}
+			v.first = true
+			v.timer.Stop()
+		}
+		pkt := *p // consumers may rewrite their RTP header
+		r.WriteRTP(&pkt)
+		v.Recv += len(pkt.Payload)
+		return true
+	}
+	return false
+}

@@ -24,9 +24,11 @@ func Dial(rawURL string) (core.Producer, error) {
 	}
 
 	u, _ := url.Parse(rawURL)
-	query := u.Query()
+	return dial(client, u.Query())
+}
 
-	err = client.StartMedia(query.Get("channel"), query.Get("subtype"), query.Get("audio"))
+func dial(client *Client, query url.Values) (core.Producer, error) {
+	err := client.StartMedia(query.Get("channel"), query.Get("subtype"), query.Get("audio"))
 	if err != nil {
 		_ = client.Close()
 		return nil, err
@@ -39,17 +41,21 @@ func Dial(rawURL string) (core.Producer, error) {
 	}
 
 	return &Producer{
-		Connection: core.Connection{
-			ID:         core.NewID(),
-			FormatName: "xiaomi/miss",
-			Protocol:   client.Protocol(),
-			RemoteAddr: client.RemoteAddr().String(),
-			UserAgent:  client.Version(),
-			Medias:     medias,
-			Transport:  client,
-		},
-		client: client,
+		Connection: client.connection(medias),
+		client:     client,
 	}, nil
+}
+
+func (c *Client) connection(medias []*core.Media) core.Connection {
+	return core.Connection{
+		ID:         core.NewID(),
+		FormatName: "xiaomi/miss",
+		Protocol:   c.Protocol(),
+		RemoteAddr: c.RemoteAddr().String(),
+		UserAgent:  c.Version(),
+		Medias:     medias,
+		Transport:  c,
+	}
 }
 
 func probe(client *Client, audio bool) ([]*core.Media, error) {
@@ -69,27 +75,13 @@ func probe(client *Client, audio bool) ([]*core.Media, error) {
 		}
 
 		switch pkt.CodecID {
-		case codecH264:
+		case codecH264, codecH265:
 			if vcodec == nil {
-				buf := annexb.EncodeToAVCC(pkt.Payload)
-				if h264.NALUType(buf) == h264.NALUTypeSPS {
-					vcodec = h264.AVCCToCodec(buf)
-				}
+				vcodec = pkt.videoCodec(annexb.EncodeToAVCC(pkt.Payload))
 			}
-		case codecH265:
-			if vcodec == nil {
-				buf := annexb.EncodeToAVCC(pkt.Payload)
-				if h265.NALUType(buf) == h265.NALUTypeVPS {
-					vcodec = h265.AVCCToCodec(buf)
-				}
-			}
-		case codecPCMA:
+		default:
 			if acodec == nil {
-				acodec = &core.Codec{Name: core.CodecPCMA, ClockRate: pkt.SampleRate()}
-			}
-		case codecOPUS:
-			if acodec == nil {
-				acodec = &core.Codec{Name: core.CodecOpus, ClockRate: 48000, Channels: 2}
+				acodec = pkt.audioCodec()
 			}
 		}
 
@@ -100,6 +92,10 @@ func probe(client *Client, audio bool) ([]*core.Media, error) {
 
 	_ = client.SetDeadline(time.Time{})
 
+	return mediaTracks(vcodec, acodec), nil
+}
+
+func mediaTracks(vcodec, acodec *core.Codec) []*core.Media {
 	medias := []*core.Media{
 		{
 			Kind:      core.KindVideo,
@@ -122,7 +118,7 @@ func probe(client *Client, audio bool) ([]*core.Media, error) {
 		})
 	}
 
-	return medias, nil
+	return medias
 }
 
 const timestamp40ms = 48000 * 0.040
@@ -142,50 +138,7 @@ func (p *Producer) Start() error {
 
 		p.Recv += len(pkt.Payload)
 
-		// TODO: rewrite this
-		var name string
-		var pkt2 *core.Packet
-
-		switch pkt.CodecID {
-		case codecH264, codecH265:
-			pkt2 = &core.Packet{
-				Header: rtp.Header{
-					SequenceNumber: uint16(pkt.Sequence),
-					Timestamp:      TimeToRTP(pkt.Timestamp, 90000),
-				},
-				Payload: annexb.EncodeToAVCC(pkt.Payload),
-			}
-			if pkt.CodecID == codecH264 {
-				name = core.CodecH264
-			} else {
-				name = core.CodecH265
-			}
-		case codecPCMA:
-			name = core.CodecPCMA
-			pkt2 = &core.Packet{
-				Header: rtp.Header{
-					Version:        2,
-					Marker:         true,
-					SequenceNumber: uint16(pkt.Sequence),
-					Timestamp:      audioTS,
-				},
-				Payload: pkt.Payload,
-			}
-			audioTS += uint32(len(pkt.Payload))
-		case codecOPUS:
-			name = core.CodecOpus
-			pkt2 = &core.Packet{
-				Header: rtp.Header{
-					Version:        2,
-					Marker:         true,
-					SequenceNumber: uint16(pkt.Sequence),
-					Timestamp:      audioTS,
-				},
-				Payload: pkt.Payload,
-			}
-			// known cameras sends packets with 40ms long
-			audioTS += timestamp40ms
-		}
+		name, pkt2 := pkt.rtp(&audioTS)
 
 		for _, recv := range p.Receivers {
 			if recv.Codec.Name == name {
@@ -194,6 +147,54 @@ func (p *Producer) Start() error {
 			}
 		}
 	}
+}
+
+func (p *Packet) videoCodec(avcc []byte) *core.Codec {
+	switch p.CodecID {
+	case codecH264:
+		if h264.NALUType(avcc) == h264.NALUTypeSPS {
+			return h264.AVCCToCodec(avcc)
+		}
+	case codecH265:
+		if h265.NALUType(avcc) == h265.NALUTypeVPS {
+			return h265.AVCCToCodec(avcc)
+		}
+	}
+	return nil
+}
+
+func (p *Packet) audioCodec() *core.Codec {
+	switch p.CodecID {
+	case codecPCMA:
+		return &core.Codec{Name: core.CodecPCMA, ClockRate: p.SampleRate()}
+	case codecOPUS:
+		return &core.Codec{Name: core.CodecOpus, ClockRate: 48000, Channels: 2}
+	}
+	return nil
+}
+
+func (p *Packet) rtp(audioTS *uint32) (string, *core.Packet) {
+	h := rtp.Header{SequenceNumber: uint16(p.Sequence)}
+	switch p.CodecID {
+	case codecH264, codecH265:
+		h.Timestamp = TimeToRTP(p.Timestamp, 90000)
+		name := core.CodecH265
+		if p.CodecID == codecH264 {
+			name = core.CodecH264
+		}
+		return name, &core.Packet{Header: h, Payload: annexb.EncodeToAVCC(p.Payload)}
+	case codecPCMA, codecOPUS:
+		h.Version, h.Marker, h.Timestamp = 2, true, *audioTS
+		name := core.CodecPCMA
+		if p.CodecID == codecOPUS {
+			name = core.CodecOpus
+			*audioTS += timestamp40ms
+		} else {
+			*audioTS += uint32(len(p.Payload))
+		}
+		return name, &core.Packet{Header: h, Payload: p.Payload}
+	}
+	return "", nil
 }
 
 func (p *Producer) Stop() error {
