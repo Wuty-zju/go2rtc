@@ -40,6 +40,7 @@ type lens struct {
 	guarded, rewound bool
 	last             uint64
 	recovery         time.Time
+	recovered        bool // delivered a forward keyframe since the last expansion or rewind
 }
 
 // Dial is the entry for a freshly cloud-authorized MISS camera.
@@ -107,6 +108,7 @@ func (d *Cameras) Dial(u *url.URL) (core.Producer, error) {
 		other := &c.lenses[1-i]
 		if request && other.hasPlayingVideo() {
 			other.guarded = true
+			other.recovered = false
 			other.recovery = time.Now().Add(10 * time.Second)
 		}
 		c.mu.Unlock()
@@ -190,6 +192,9 @@ func (c *camera) receive(p *Packet, audioTS *uint32) {
 	for i := range c.lenses {
 		l := &c.lenses[i]
 		if !l.recovery.IsZero() && now.After(l.recovery) {
+			if c.finishRecovery(i) { // a completed probe may not have selected video
+				continue
+			}
 			c.retire(errors.New("xiaomi: original lens stalled on expansion"), false)
 			return
 		}
@@ -240,13 +245,14 @@ func (c *camera) receive(p *Packet, audioTS *uint32) {
 		}
 		if video && delivered {
 			if !l.recovery.IsZero() && p.Timestamp > l.last {
-				if key && !c.lenses[1-i].waitingForVideo() {
-					l.recovery = time.Time{}
-				} else {
-					l.recovery = now.Add(10 * time.Second)
-				}
+				l.recovery = now.Add(10 * time.Second)
+				l.recovered = l.recovered || key
 			}
 			l.last = p.Timestamp
+			if key {
+				c.finishRecovery(i)
+				c.finishRecovery(1 - i)
+			}
 		}
 	}
 }
@@ -290,6 +296,16 @@ func (l *lens) waitingForVideo() bool {
 	return false
 }
 
+func (c *camera) finishRecovery(i int) bool {
+	l := &c.lenses[i]
+	if !l.recovered || c.lenses[1-i].waitingForVideo() {
+		return false
+	}
+	l.recovered = false
+	l.recovery = time.Time{}
+	return true
+}
+
 // The other lens' keyframe cannot mark the end of an older queued GOP on this lens.
 func (l *lens) accept(ms uint64, key bool, now time.Time) bool {
 	if !l.guarded {
@@ -297,6 +313,7 @@ func (l *lens) accept(ms uint64, key bool, now time.Time) bool {
 	}
 	if ms < l.last && !l.rewound {
 		l.rewound = true
+		l.recovered = false
 		l.recovery = now.Add(10 * time.Second)
 	}
 	if l.rewound && key && ms > l.last {

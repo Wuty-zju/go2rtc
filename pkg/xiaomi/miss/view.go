@@ -72,6 +72,7 @@ func (v *view) Start() error {
 	for _, r := range v.Receivers {
 		v.awaitPicture(r.Codec)
 	}
+	c.finishRecovery(1 - v.index)
 	c.mu.Unlock()
 	select {
 	case <-v.done:
@@ -105,6 +106,7 @@ func (v *view) detach(err error) {
 	v.err = err
 	l := &c.lenses[v.index]
 	delete(l.views, v)
+	c.finishRecovery(1 - v.index)
 	close(v.done)
 	if v.pictureTimer != nil {
 		v.pictureTimer.Stop()
@@ -118,7 +120,7 @@ func (v *view) detach(err error) {
 		return
 	}
 	l.last = 0
-	l.rewound, l.guarded = false, false
+	l.rewound, l.guarded, l.recovered = false, false, false
 	l.recovery = time.Time{}
 	if err != io.EOF && !l.waitingForVideo() {
 		l.retry = true

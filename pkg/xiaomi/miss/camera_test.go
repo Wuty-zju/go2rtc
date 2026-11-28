@@ -88,18 +88,25 @@ func TestSharedLensLifetime(t *testing.T) {
 			require.NoError(t, err)
 			go p.Start()
 			synctest.Wait()
-			picture(lens)
-			require.Equal(t, 1, track.Packets)
 			return p, track
 		}
 
-		primary, _ := open("", 0)
+		primary, original := open("", 0)
+		picture(0)
 		secondary, track := open("&channel=2", 1)
+		picture(0) // the original recovers while the secondary is waiting for its first picture
+		require.Equal(t, 2, original.Packets)
+		picture(1)
+		for range 2 {
+			time.Sleep(6 * time.Second)
+			picture(1)
+		}
+		require.Equal(t, 3, track.Packets)
 		require.NoError(t, primary.Stop())
 		require.Equal(t, 2, wire.writes, "only the two start commands should have been sent")
 		require.Zero(t, wire.closes)
 		picture(1)
-		require.Equal(t, 2, track.Packets)
+		require.Equal(t, 4, track.Packets)
 		require.NoError(t, secondary.Stop())
 		require.Equal(t, 1, wire.closes)
 		_, active := cameras.active.Load(id)
