@@ -13,14 +13,14 @@ import (
 
 type view struct {
 	core.Connection
-	camera         *camera
-	index          int
-	done           chan struct{}
-	err            error
-	video          bool
-	running, first bool
-	timer          *time.Timer
-	input          *core.Sender
+	camera       *camera
+	index        int
+	done         chan struct{}
+	err          error
+	running      bool
+	hasPicture   bool
+	pictureTimer *time.Timer
+	input        *core.Sender
 }
 
 func (v *view) probe(ready <-chan struct{}) (core.Producer, error) {
@@ -59,9 +59,8 @@ func (v *view) GetTrack(m *core.Media, codec *core.Codec) (*core.Receiver, error
 		return nil, v.err
 	}
 	r, err := v.Connection.GetTrack(m, codec)
-	if m.Kind == core.KindVideo {
-		v.video = true
-		v.awaitPicture()
+	if v.running && err == nil {
+		v.awaitPicture(codec)
 	}
 	return r, err
 }
@@ -70,7 +69,9 @@ func (v *view) Start() error {
 	c := v.camera
 	c.mu.Lock()
 	v.running = true
-	v.awaitPicture()
+	for _, r := range v.Receivers {
+		v.awaitPicture(r.Codec)
+	}
 	c.mu.Unlock()
 	select {
 	case <-v.done:
@@ -80,16 +81,16 @@ func (v *view) Start() error {
 	}
 }
 
-// Describing a source or attaching only its audio does not require a video picture.
-func (v *view) awaitPicture() {
-	if !v.video || !v.running || v.first || v.timer != nil || v.err != nil {
+// Tracks can be attached before or after playback starts.
+func (v *view) awaitPicture(codec *core.Codec) {
+	if !codec.IsVideo() || v.hasPicture || v.pictureTimer != nil || v.err != nil {
 		return
 	}
-	v.timer = time.AfterFunc(15*time.Second, func() {
+	v.pictureTimer = time.AfterFunc(15*time.Second, func() {
 		c := v.camera
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		if !v.first && c.err == nil {
+		if v.pictureTimer != nil && c.err == nil {
 			v.detach(errors.New("xiaomi: timed out waiting for lens keyframe"))
 		}
 	})
@@ -105,24 +106,22 @@ func (v *view) detach(err error) {
 	l := &c.lenses[v.index]
 	delete(l.views, v)
 	close(v.done)
-	if v.timer != nil {
-		v.timer.Stop()
+	if v.pictureTimer != nil {
+		v.pictureTimer.Stop()
+		v.pictureTimer = nil
 	}
-	for x := range l.views {
-		if x.first {
-			return
-		}
+	if len(l.views) == 0 && len(c.lenses[1-v.index].views) == 0 {
+		c.retire(err, true)
+		return
+	}
+	if l.hasPlayingVideo() {
+		return
 	}
 	l.last = 0
 	l.rewound, l.guarded = false, false
 	l.recovery = time.Time{}
 	if err != io.EOF && !l.waitingForVideo() {
-		l.playable = false
 		l.retry = true
-	}
-
-	if len(l.views) == 0 && len(c.lenses[1-v.index].views) == 0 {
-		c.retire(err, true)
 	}
 }
 
@@ -254,12 +253,13 @@ func (v *view) deliver(name string, p *core.Packet, video, key bool) bool {
 		if r.Codec.Name != name {
 			continue
 		}
-		if video && !v.first {
+		if video && v.pictureTimer != nil {
 			if !key {
 				return false
 			}
-			v.first = true
-			v.timer.Stop()
+			v.hasPicture = true
+			v.pictureTimer.Stop()
+			v.pictureTimer = nil
 		}
 		pkt := *p // consumers may rewrite their RTP header
 		r.WriteRTP(&pkt)

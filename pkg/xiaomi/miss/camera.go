@@ -31,12 +31,11 @@ type camera struct {
 }
 
 type lens struct {
-	views    map[*view]struct{}
-	quality  string
-	codec    *core.Codec
-	ready    chan struct{} // open until both descriptors are available
-	playable bool
-	retry    bool
+	views   map[*view]struct{}
+	quality string
+	codec   *core.Codec
+	ready   chan struct{} // open until both descriptors are available
+	retry   bool
 	// A second VideoStart can return pictures from before the original viewer's last picture.
 	guarded, rewound bool
 	last             uint64
@@ -106,16 +105,10 @@ func (d *Cameras) Dial(u *url.URL) (core.Producer, error) {
 		l.views[v] = struct{}{}
 		ready := l.ready
 		other := &c.lenses[1-i]
-		if request {
-			for observer := range other.views {
-				if observer.first {
-					other.guarded = true
-					other.recovery = time.Now().Add(10 * time.Second)
-					break
-				}
-			}
+		if request && other.hasPlayingVideo() {
+			other.guarded = true
+			other.recovery = time.Now().Add(10 * time.Second)
 		}
-		primary, secondary := c.lenses[0].quality, c.lenses[1].quality
 		c.mu.Unlock()
 
 		var err error
@@ -126,10 +119,10 @@ func (d *Cameras) Dial(u *url.URL) (core.Producer, error) {
 				defer c.mu.Unlock()
 				c.retire(errors.New("xiaomi: video start timed out"), false)
 			})
-			if primary == "" || secondary == "" {
+			if other.quality == "" {
 				err = c.client.StartMedia(ch, quality, audio)
 			} else {
-				err = c.client.startBoth(primary, secondary, audio)
+				err = c.client.startBoth(c.lenses[0].quality, c.lenses[1].quality, audio)
 			}
 			if !deadline.Stop() {
 				<-c.done
@@ -204,8 +197,8 @@ func (c *camera) receive(p *Packet, audioTS *uint32) {
 	video := p.CodecID == codecH264 || p.CodecID == codecH265
 	index := int(p.Flags >> 24 & 1)
 	l := &c.lenses[index]
-	// A dual-start remains in effect until the last close. A known idle lens needs no conversion.
-	if video && len(l.views) == 0 && (l.quality == "" || l.playable) {
+	// A late keyframe on an idle lens can still cancel a pending retry.
+	if video && len(l.views) == 0 && !l.retry {
 		return
 	}
 	name, rt := p.rtp(audioTS)
@@ -224,7 +217,7 @@ func (c *camera) receive(p *Packet, audioTS *uint32) {
 		}
 		key = key && l.codec != nil && name == l.codec.Name
 		if key {
-			l.playable, l.retry = true, false
+			l.retry = false
 		}
 	} else if c.audio == nil {
 		c.audio = p.audioCodec()
@@ -278,10 +271,19 @@ func (p *Packet) lensCodec(avcc []byte) *core.Codec {
 	return codec
 }
 
+func (l *lens) hasPlayingVideo() bool {
+	for v := range l.views {
+		if v.hasPicture {
+			return true
+		}
+	}
+	return false
+}
+
 // A pending probe still needs the video description before it can select tracks.
 func (l *lens) waitingForVideo() bool {
 	for v := range l.views {
-		if v.Medias == nil || (v.running && v.video && !v.first) {
+		if v.Medias == nil || v.pictureTimer != nil {
 			return true
 		}
 	}
@@ -297,11 +299,8 @@ func (l *lens) accept(ms uint64, key bool, now time.Time) bool {
 		l.rewound = true
 		l.recovery = now.Add(10 * time.Second)
 	}
-	if l.rewound {
-		if !key || ms <= l.last {
-			return false
-		}
+	if l.rewound && key && ms > l.last {
 		l.rewound = false
 	}
-	return true
+	return !l.rewound
 }
