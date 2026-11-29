@@ -1,7 +1,9 @@
 package miss
 
 import (
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/url"
 	"time"
 
@@ -23,6 +25,15 @@ func Dial(rawURL string) (core.Producer, error) {
 		return nil, err
 	}
 
+	if s := client.sub; s != nil && client.model == model082ac1 {
+		// A raw MISS Client reads packets directly; a Producer subscribes to tracks.
+		s.mux.mu.Lock()
+		if s.mux.lenses == nil {
+			s.mux.lenses = &dualLens{}
+		}
+		s.video = &lensPlayback{}
+		s.mux.mu.Unlock()
+	}
 	u, _ := url.Parse(rawURL)
 	query := u.Query()
 
@@ -54,10 +65,16 @@ func Dial(rawURL string) (core.Producer, error) {
 
 func probe(client *Client, audio bool) ([]*core.Media, error) {
 	_ = client.SetDeadline(time.Now().Add(15 * time.Second))
-
 	var vcodec, acodec *core.Codec
-
+	sub := client.lensSubscription()
 	for {
+		if sub != nil {
+			vcodec, acodec = sub.probeCodecs()
+		}
+		if vcodec != nil && (!audio || acodec != nil) {
+			break
+		}
+
 		pkt, err := client.ReadPacket()
 		if err != nil {
 			if vcodec != nil {
@@ -67,37 +84,16 @@ func probe(client *Client, audio bool) ([]*core.Media, error) {
 			}
 			return nil, fmt.Errorf("xiaomi: probe: %w", err)
 		}
-
-		switch pkt.CodecID {
-		case codecH264:
-			if vcodec == nil {
-				buf := annexb.EncodeToAVCC(pkt.Payload)
-				if h264.NALUType(buf) == h264.NALUTypeSPS {
-					vcodec = h264.AVCCToCodec(buf)
-				}
-			}
-		case codecH265:
-			if vcodec == nil {
-				buf := annexb.EncodeToAVCC(pkt.Payload)
-				if h265.NALUType(buf) == h265.NALUTypeVPS {
-					vcodec = h265.AVCCToCodec(buf)
-				}
-			}
-		case codecPCMA:
-			if acodec == nil {
-				acodec = &core.Codec{Name: core.CodecPCMA, ClockRate: pkt.SampleRate()}
-			}
-		case codecOPUS:
-			if acodec == nil {
-				acodec = &core.Codec{Name: core.CodecOpus, ClockRate: 48000, Channels: 2}
-			}
+		if sub != nil {
+			continue // the shared reader has already inspected this packet
 		}
-
-		if vcodec != nil && (acodec != nil || !audio) {
-			break
+		if vcodec == nil {
+			vcodec = pkt.videoCodec()
+		}
+		if acodec == nil {
+			acodec = pkt.audioCodec()
 		}
 	}
-
 	_ = client.SetDeadline(time.Time{})
 
 	medias := []*core.Media{
@@ -125,19 +121,84 @@ func probe(client *Client, audio bool) ([]*core.Media, error) {
 	return medias, nil
 }
 
+func (p *Packet) videoCodec() *core.Codec {
+	switch p.CodecID {
+	case codecH264:
+		buf := annexb.EncodeToAVCC(p.Payload)
+		if len(buf) >= 8 && h264.NALUType(buf) == h264.NALUTypeSPS {
+			return h264.AVCCToCodec(buf)
+		}
+	case codecH265:
+		buf := annexb.EncodeToAVCC(p.Payload)
+		if len(buf) > 4 && h265.NALUType(buf) == h265.NALUTypeVPS {
+			return h265.AVCCToCodec(buf)
+		}
+	}
+	return nil
+}
+
+func (p *Packet) audioCodec() *core.Codec {
+	switch p.CodecID {
+	case codecPCMA:
+		return &core.Codec{Name: core.CodecPCMA, ClockRate: p.SampleRate()}
+	case codecOPUS:
+		return &core.Codec{Name: core.CodecOpus, ClockRate: 48000, Channels: 2}
+	}
+	return nil
+}
+
+func (p *Producer) GetTrack(m *core.Media, codec *core.Codec) (*core.Receiver, error) {
+	if s := p.client.lensSubscription(); s != nil {
+		s.video.tracks.Lock()
+		defer s.video.tracks.Unlock()
+		if s.isClosed() {
+			return nil, io.EOF
+		}
+		s.mux.mu.Lock()
+		defer s.mux.mu.Unlock()
+		if codec.IsVideo() {
+			s.awaitPicture()
+		}
+	}
+	return p.Connection.GetTrack(m, codec)
+}
+
+func (p *Producer) MarshalJSON() ([]byte, error) {
+	if s := p.client.lensSubscription(); s != nil {
+		s.video.tracks.Lock()
+		defer s.video.tracks.Unlock()
+	}
+	return json.Marshal(&p.Connection)
+}
+
 const timestamp40ms = 48000 * 0.040
 
 func (p *Producer) Start() error {
 	var audioTS uint32
+	sub := p.client.lensSubscription()
+	if sub != nil {
+		sub.video.tracks.Lock()
+		sub.mux.mu.Lock()
+		sub.video.state = lensRunning
+		for _, r := range p.Receivers {
+			if r.Codec.IsVideo() {
+				sub.awaitPicture()
+			}
+		}
+		sub.mux.finishRecovery(sub.channel ^ 1)
+		sub.mux.mu.Unlock()
+		sub.video.tracks.Unlock()
+		defer sub.close() // release this subscription before streams tries to reconnect
+	}
 
 	for {
-		_ = p.client.SetDeadline(time.Now().Add(10 * time.Second))
+		if sub == nil {
+			_ = p.client.SetDeadline(time.Now().Add(10 * time.Second))
+		}
 		pkt, err := p.client.ReadPacket()
 		if err != nil {
 			return err
 		}
-
-		p.Recv += len(pkt.Payload)
 
 		// TODO: rewrite this
 		var name string
@@ -184,16 +245,36 @@ func (p *Producer) Start() error {
 			audioTS += timestamp40ms
 		}
 
-		for _, recv := range p.Receivers {
-			if recv.Codec.Name == name {
-				recv.WriteRTP(pkt2)
-				break
+		p.deliver(sub, name, pkt, pkt2)
+	}
+}
+
+func (p *Producer) deliver(s *muxClient, name string, src *Packet, pkt *core.Packet) {
+	if s != nil {
+		s.video.tracks.Lock()
+		defer s.video.tracks.Unlock()
+		if s.isClosed() {
+			return
+		}
+	}
+	p.Recv += len(src.Payload)
+	for _, recv := range p.Receivers {
+		if recv.Codec.Name == name {
+			if s != nil && recv.Codec.IsVideo() && !s.acceptPicture(src, pkt.Payload) {
+				return
 			}
+			recv.WriteRTP(pkt)
+			break
 		}
 	}
 }
 
 func (p *Producer) Stop() error {
+	if s := p.client.lensSubscription(); s != nil {
+		_ = s.close()
+		s.video.tracks.Lock()
+		defer s.video.tracks.Unlock()
+	}
 	_ = p.client.StopMedia()
 	return p.Connection.Stop()
 }

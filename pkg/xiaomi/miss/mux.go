@@ -156,6 +156,7 @@ func dialSharedClient(u *url.URL, query url.Values, did string, sharedKey []byte
 }
 
 type mux struct {
+	lenses  *dualLens
 	client  *Client
 	startMu sync.Mutex
 
@@ -175,6 +176,7 @@ type mux struct {
 }
 
 type muxClient struct {
+	video   *lensPlayback
 	mux     *mux
 	channel uint8
 	quality string
@@ -238,40 +240,50 @@ func (m *mux) readLoop() {
 	for {
 		_ = m.client.SetDeadline(time.Now().Add(15 * time.Second))
 		pkt, err := m.client.ReadPacket()
+		if err == nil {
+			err = m.dispatch(pkt)
+		}
 		if err != nil {
 			_ = m.close(err, false)
 			return
 		}
-		m.dispatch(pkt)
 	}
 }
 
-func (m *mux) dispatch(pkt *Packet) {
+func (m *mux) dispatch(pkt *Packet) error {
 	var isVideo bool
 	switch pkt.CodecID {
 	case codecH264, codecH265:
 		isVideo = true
 	case codecPCM, codecPCMU, codecPCMA, codecOPUS:
 	default:
-		return
+		return nil
 	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	if m.closed {
-		return
+		return nil
 	}
 
 	var ch uint8
 	if isVideo {
 		var ok bool
 		if ch, ok = m.resolveChannel(pkt); !ok {
-			return
+			return nil
 		}
 	}
 
+	if m.lenses != nil {
+		if err := m.observeLens(ch, pkt, isVideo); err != nil {
+			return err
+		}
+	}
 	for _, c := range m.clients {
+		if c.video != nil && (c.video.state == lensIdle || (isVideo && c.video.state == lensRunning)) {
+			continue
+		}
 		if (isVideo && c.channel == ch) || (!isVideo && c.audio) {
 			select {
 			case c.packets <- pkt:
@@ -279,10 +291,11 @@ func (m *mux) dispatch(pkt *Packet) {
 			}
 		}
 	}
+	return nil
 }
 
 func (m *mux) resolveChannel(pkt *Packet) (uint8, bool) {
-	if m.client != nil && m.client.model == "xiaomi.camera.082ac1" {
+	if m.client != nil && m.client.model == model082ac1 {
 		return uint8(pkt.Flags >> 24 & 1), true
 	}
 	if m.client != nil && m.client.usesLensTags() {
@@ -365,7 +378,7 @@ func (s *muxClient) startMedia() error {
 	ch := s.channel
 	var prevStarted uint8
 	var prevQuality [2]string
-	var prevAudio, otherStarted, audioOn bool
+	var prevAudio, otherStarted, audioOn, retry bool
 	var q [2]string
 
 	for {
@@ -407,7 +420,8 @@ func (s *muxClient) startMedia() error {
 			}
 		}
 
-		if alreadyStarted && (!s.audio || prevAudio) {
+		retry = m.lenses != nil && m.lenses.video[ch].retry
+		if alreadyStarted && !retry && (!s.audio || prevAudio) {
 			m.mu.Unlock()
 			return nil
 		}
@@ -417,6 +431,14 @@ func (s *muxClient) startMedia() error {
 		}
 		if s.audio {
 			m.audioEnabled = true
+		}
+		if m.lenses != nil {
+			m.lenses.video[ch].retry = false
+			if _, playing := m.videoDemand(ch ^ 1); otherStarted && playing {
+				other := &m.lenses.video[ch^1]
+				other.recovery = time.Now().Add(10 * time.Second)
+				other.recovered = false
+			}
 		}
 		q = m.quality
 		audioOn = m.audioEnabled
@@ -439,6 +461,9 @@ func (s *muxClient) startMedia() error {
 		m.startedMask = prevStarted
 		m.quality = prevQuality
 		m.audioEnabled = prevAudio
+		if retry {
+			m.lenses.video[ch].retry = true
+		}
 		m.mu.Unlock()
 	}
 	return err
@@ -484,6 +509,9 @@ func (s *muxClient) readPacket() (*Packet, error) {
 		}
 
 		pkt, retry, err := s.waitPacket(deadline, ch)
+		if errors.Is(err, os.ErrDeadlineExceeded) && s.video != nil {
+			_ = s.detach(true)
+		}
 		if !retry {
 			return pkt, err
 		}
@@ -519,7 +547,9 @@ func (s *muxClient) waitPacket(deadline time.Time, ch <-chan struct{}) (*Packet,
 	}
 }
 
-func (s *muxClient) close() error {
+func (s *muxClient) close() error { return s.detach(false) }
+
+func (s *muxClient) detach(retry bool) error {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -536,6 +566,18 @@ func (s *muxClient) close() error {
 			m.clients = append(m.clients[:i], m.clients[i+1:]...)
 			break
 		}
+	}
+	if s.video != nil {
+		l := &m.lenses.video[s.channel]
+		waiting, playing := m.videoDemand(s.channel)
+		if !playing {
+			l.last, l.recovered, l.recovery = 0, false, time.Time{}
+		}
+		s.video.state = lensIdle
+		if retry && !waiting && !playing {
+			l.retry = true
+		}
+		m.finishRecovery(s.channel ^ 1)
 	}
 	var client *Client
 	var doStop bool
