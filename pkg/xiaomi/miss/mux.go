@@ -282,6 +282,9 @@ func (m *mux) dispatch(pkt *Packet) {
 }
 
 func (m *mux) resolveChannel(pkt *Packet) (uint8, bool) {
+	if m.client != nil && m.client.model == "xiaomi.camera.082ac1" {
+		return uint8(pkt.Flags >> 24 & 1), true
+	}
 	if m.client != nil && m.client.usesLensTags() {
 		// Measured CW500 flags: 0x000EA000 / 0x014EA000 (HD),
 		// 0x0006A000 / 0x0146A000 (SD).
