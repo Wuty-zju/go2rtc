@@ -37,18 +37,17 @@ func Init() {
 			return nil, err
 		}
 
-		var cs2 bool
+		var signedCS2 bool
 		if u.User != nil {
-			cs2, err = getCameraURL(u)
+			rawURL, signedCS2, err = getCameraURL(u)
 			if err != nil {
 				return nil, err
 			}
-			rawURL = u.String()
 		}
 
 		log.Debug().Msgf("xiaomi: dial %s", rawURL)
 
-		if cs2 {
+		if signedCS2 {
 			return cameras.Dial(u)
 		}
 		return xiaomi.Dial(rawURL)
@@ -97,7 +96,7 @@ func cloudUserRequest(user *url.Userinfo, apiURL, params string) ([]byte, error)
 	return cloudRequest(userID, region, apiURL, params)
 }
 
-func getCameraURL(url *url.URL) (bool, error) {
+func getCameraURL(url *url.URL) (string, bool, error) {
 	model := url.Query().Get("model")
 
 	// It is not known which models need to be awakened.
@@ -109,17 +108,18 @@ func getCameraURL(url *url.URL) (bool, error) {
 	// The getMissURL request has a fallback to getP2PURL.
 	// But for known models we can save one request to the cloud.
 	if xiaomi.IsLegacy(model) {
-		return false, getLegacyURL(url)
+		rawURL, err := getLegacyURL(url)
+		return rawURL, false, err
 	}
 	return getMissURL(url)
 }
 
-func getLegacyURL(url *url.URL) error {
+func getLegacyURL(url *url.URL) (string, error) {
 	query := url.Query()
 
 	clientPublic, clientPrivate, err := crypto.GenerateKey()
 	if err != nil {
-		return err
+		return "", err
 	}
 
 	params := fmt.Sprintf(`{"did":"%s","toSignAppData":"%x"}`, query.Get("did"), clientPublic)
@@ -128,7 +128,7 @@ func getLegacyURL(url *url.URL) error {
 	region, _ := url.User.Password()
 	res, err := cloudRequest(userID, region, "/device/devicepass", params)
 	if err != nil {
-		return err
+		return "", err
 	}
 
 	var v struct {
@@ -138,7 +138,7 @@ func getLegacyURL(url *url.URL) error {
 		Sign      string `json:"signForAppData"`
 	}
 	if err = json.Unmarshal(res, &v); err != nil {
-		return err
+		return "", err
 	}
 
 	query.Set("uid", v.UID)
@@ -153,13 +153,13 @@ func getLegacyURL(url *url.URL) error {
 	}
 
 	url.RawQuery = query.Encode()
-	return nil
+	return url.String(), nil
 }
 
-func getMissURL(url *url.URL) (bool, error) {
+func getMissURL(url *url.URL) (string, bool, error) {
 	clientPublic, clientPrivate, err := crypto.GenerateKey()
 	if err != nil {
-		return false, err
+		return "", false, err
 	}
 
 	query := url.Query()
@@ -171,9 +171,10 @@ func getMissURL(url *url.URL) (bool, error) {
 	res, err := cloudUserRequest(url.User, "/v2/device/miss_get_vendor", params)
 	if err != nil {
 		if strings.Contains(err.Error(), "no available vendor support") {
-			return false, getLegacyURL(url)
+			rawURL, err := getLegacyURL(url)
+			return rawURL, false, err
 		}
-		return false, err
+		return "", false, err
 	}
 
 	var v struct {
@@ -187,7 +188,7 @@ func getMissURL(url *url.URL) (bool, error) {
 		Sign      string `json:"sign"`
 	}
 	if err = json.Unmarshal(res, &v); err != nil {
-		return false, err
+		return "", false, err
 	}
 
 	query.Set("client_public", hex.EncodeToString(clientPublic))
@@ -201,7 +202,7 @@ func getMissURL(url *url.URL) (bool, error) {
 	}
 
 	url.RawQuery = query.Encode()
-	return v.Vendor.ID == 4 && v.Sign != "" && v.PublicKey != "", nil
+	return url.String(), v.Vendor.ID == 4 && v.Sign != "" && v.PublicKey != "", nil
 }
 
 func getVendorName(i byte) string {
