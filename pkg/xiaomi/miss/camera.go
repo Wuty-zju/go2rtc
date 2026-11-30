@@ -207,7 +207,7 @@ func (c *camera) receive(p *Packet, audioTS *uint32) {
 		return
 	}
 	name, rt := p.rtp(audioTS)
-	if rt == nil {
+	if name == "" {
 		return
 	}
 	key := false
@@ -239,7 +239,7 @@ func (c *camera) receive(p *Packet, audioTS *uint32) {
 		}
 		delivered := false
 		for v := range l.views {
-			if v.deliver(name, rt, video, key) {
+			if v.deliver(name, &rt, video, key) {
 				delivered = true
 			}
 		}

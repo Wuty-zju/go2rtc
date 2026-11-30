@@ -139,10 +139,13 @@ func (p *Producer) Start() error {
 		p.Recv += len(pkt.Payload)
 
 		name, pkt2 := pkt.rtp(&audioTS)
+		if name == "" {
+			continue
+		}
 
 		for _, recv := range p.Receivers {
 			if recv.Codec.Name == name {
-				recv.WriteRTP(pkt2)
+				recv.WriteRTP(new(pkt2))
 				break
 			}
 		}
@@ -173,7 +176,7 @@ func (p *Packet) audioCodec() *core.Codec {
 	return nil
 }
 
-func (p *Packet) rtp(audioTS *uint32) (string, *core.Packet) {
+func (p *Packet) rtp(audioTS *uint32) (string, core.Packet) {
 	h := rtp.Header{SequenceNumber: uint16(p.Sequence)}
 	switch p.CodecID {
 	case codecH264, codecH265:
@@ -182,7 +185,7 @@ func (p *Packet) rtp(audioTS *uint32) (string, *core.Packet) {
 		if p.CodecID == codecH264 {
 			name = core.CodecH264
 		}
-		return name, &core.Packet{Header: h, Payload: annexb.EncodeToAVCC(p.Payload)}
+		return name, core.Packet{Header: h, Payload: annexb.EncodeToAVCC(p.Payload)}
 	case codecPCMA, codecOPUS:
 		h.Version, h.Marker, h.Timestamp = 2, true, *audioTS
 		name := core.CodecPCMA
@@ -192,9 +195,9 @@ func (p *Packet) rtp(audioTS *uint32) (string, *core.Packet) {
 		} else {
 			*audioTS += uint32(len(p.Payload))
 		}
-		return name, &core.Packet{Header: h, Payload: p.Payload}
+		return name, core.Packet{Header: h, Payload: p.Payload}
 	}
-	return "", nil
+	return "", core.Packet{}
 }
 
 func (p *Producer) Stop() error {

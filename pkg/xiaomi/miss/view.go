@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"slices"
 	"sync"
 	"time"
 
@@ -20,7 +21,6 @@ type view struct {
 	running      bool
 	hasPicture   bool
 	pictureTimer *time.Timer
-	input        *core.Sender
 }
 
 func (v *view) probe(ready <-chan struct{}) (core.Producer, error) {
@@ -133,7 +133,6 @@ func (v *view) stop(reason error) {
 	c := v.camera
 	c.mu.Lock()
 	v.detach(reason)
-	v.input = nil
 	_ = v.Connection.Stop()
 	retiring := c.err != nil
 	c.mu.Unlock()
@@ -161,7 +160,7 @@ func (v *view) AddTrack(m *core.Media, _ *core.Codec, track *core.Receiver) erro
 	if v.err != nil {
 		return v.err
 	}
-	if v.input != nil {
+	if len(v.Senders) != 0 {
 		if !c.speaker.TryLock() {
 			return errors.New("xiaomi: speaker busy")
 		}
@@ -170,11 +169,10 @@ func (v *view) AddTrack(m *core.Media, _ *core.Codec, track *core.Receiver) erro
 		if active {
 			return errors.New("xiaomi: speaker busy")
 		}
-		v.input.Close()
+		v.Senders[0].Close()
 	}
 	var s *core.Sender
 	s = c.client.speakerSender(m, track, func(codec uint32, data []byte) { v.write(s, codec, data) })
-	v.input = s
 	v.Senders = []*core.Sender{s}
 	s.HandleRTP(track)
 	return nil
@@ -189,7 +187,7 @@ func (v *view) write(s *core.Sender, codec uint32, b []byte) {
 	sp.Lock()
 	defer sp.Unlock()
 	c.mu.Lock()
-	live := c.err == nil && v.err == nil && v.input == s
+	live := c.err == nil && v.err == nil && slices.Contains(v.Senders, s)
 	abandoned := sp.owner != nil && sp.owner.err != nil
 	c.mu.Unlock()
 	if !live {
