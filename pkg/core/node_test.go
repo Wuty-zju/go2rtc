@@ -87,9 +87,10 @@ func TestRequestKeyframeConcurrent(t *testing.T) {
 			}
 			a.OnKeyframe(handler)
 		}
-		sender.Close()
 	}()
 	wg.Wait()
+	// Only an attached sender can forward a keyframe request.
+	sender.Close()
 
 	for range 1000 {
 		requireKeyframe(t, calls)
