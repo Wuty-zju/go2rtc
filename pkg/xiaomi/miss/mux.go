@@ -237,19 +237,25 @@ func (m *mux) attach(ch uint8, quality string, audio bool) (*Client, error) {
 }
 
 func (m *mux) readLoop() {
-	for {
+	m.mu.Lock()
+	for !m.closed {
 		_ = m.client.SetDeadline(time.Now().Add(15 * time.Second))
+		m.mu.Unlock()
 		pkt, err := m.client.ReadPacket()
+		m.mu.Lock()
 		if err == nil {
 			err = m.dispatch(pkt)
 		}
 		if err != nil {
+			m.mu.Unlock()
 			_ = m.close(err, false)
 			return
 		}
 	}
+	m.mu.Unlock()
 }
 
+// Called with m.mu held by the device reader.
 func (m *mux) dispatch(pkt *Packet) error {
 	var isVideo bool
 	switch pkt.CodecID {
@@ -259,9 +265,6 @@ func (m *mux) dispatch(pkt *Packet) error {
 	default:
 		return nil
 	}
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
 
 	if m.closed {
 		return nil
@@ -354,18 +357,20 @@ func (m *mux) close(err error, stop bool) error {
 	m.mu.Lock()
 	client, doStop, onClose := m.closeLocked(err, stop)
 	m.mu.Unlock()
-	return closeUnderlying(client, doStop, onClose)
+	return m.closeUnderlying(client, doStop, onClose)
 }
 
-func closeUnderlying(client *Client, stop bool, onClose func()) error {
+func (m *mux) closeUnderlying(client *Client, stop bool, onClose func()) error {
 	if onClose != nil {
 		defer onClose()
 	}
 	if client == nil {
 		return nil
 	}
-	if stop {
+	// A pending VideoStart needs Close to interrupt it; VideoStop would wait behind it.
+	if stop && m.startMu.TryLock() {
 		_ = client.StopMedia()
+		m.startMu.Unlock()
 	}
 	return client.Close()
 }
@@ -452,7 +457,13 @@ func (s *muxClient) startMedia() error {
 	}
 	var err error
 	if otherStarted {
+		// Live packets keep extending the transport deadline while VideoStart is writing.
+		timer := time.AfterFunc(15*time.Second, func() { _ = m.close(os.ErrDeadlineExceeded, false) })
 		err = m.client.startMediaDual(q[0], q[1], a)
+		if !timer.Stop() {
+			<-m.done
+			return os.ErrDeadlineExceeded
+		}
 	} else {
 		err = m.client.StartMedia(strconv.Itoa(int(ch)), q[ch], a)
 	}
@@ -587,5 +598,5 @@ func (s *muxClient) detach(retry bool) error {
 	}
 	m.mu.Unlock()
 
-	return closeUnderlying(client, doStop, onClose)
+	return m.closeUnderlying(client, doStop, onClose)
 }
