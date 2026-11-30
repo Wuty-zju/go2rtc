@@ -3,7 +3,6 @@ package rtsp
 import (
 	"encoding/binary"
 	"io"
-	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/aac"
 	"github.com/AlexxIT/go2rtc/pkg/core"
@@ -271,9 +270,7 @@ func (c *Conn) writeInterleavedData(data []byte) error {
 	conn, transport, udp, addresses := c.conn, c.Transport, c.udpConn, c.udpAddr
 	c.stateMu.Unlock()
 	if transport != "udp" {
-		_ = conn.SetWriteDeadline(time.Now().Add(Timeout))
-		_, err := conn.Write(data)
-		return err
+		return c.writeConn(conn, data)
 	}
 
 	for len(data) >= 4 && data[0] == '$' {
