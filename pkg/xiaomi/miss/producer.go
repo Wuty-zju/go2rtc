@@ -188,7 +188,6 @@ func (p *Producer) Start() error {
 		sub.mux.finishRecovery(sub.channel ^ 1)
 		sub.mux.mu.Unlock()
 		sub.video.tracks.Unlock()
-		defer sub.close() // release this subscription before streams tries to reconnect
 	}
 
 	for {
@@ -197,6 +196,9 @@ func (p *Producer) Start() error {
 		}
 		pkt, err := p.client.ReadPacket()
 		if err != nil {
+			// Free the camera slot now: streams stops this producer only after
+			// the reconnect succeeds, and the reconnect may need that slot.
+			_ = p.client.Close()
 			return err
 		}
 
