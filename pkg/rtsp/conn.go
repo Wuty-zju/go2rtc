@@ -54,6 +54,7 @@ type Conn struct {
 
 	state   atomic.Uint32
 	stateMu sync.Mutex
+	writeMu sync.Mutex
 
 	udpConn []*net.UDPConn
 	udpAddr []*net.UDPAddr
@@ -399,11 +400,7 @@ func (c *Conn) WriteRequest(req *tcp.Request) error {
 
 	c.Fire(req)
 
-	if err := c.conn.SetWriteDeadline(time.Now().Add(core.ConnDeadline)); err != nil {
-		return err
-	}
-
-	return req.Write(c.conn)
+	return c.write([]byte(req.String()))
 }
 
 func (c *Conn) ReadRequest() (*tcp.Request, error) {
@@ -429,7 +426,7 @@ func (c *Conn) WriteResponse(res *tcp.Response) error {
 	if res.Request != nil && res.Request.Header != nil {
 		seq := res.Request.Header.Get("CSeq")
 		if seq != "" {
-			res.Header.Set("CSeq", seq)
+			res.Header["CSeq"] = []string{seq}
 		}
 	}
 
@@ -448,11 +445,7 @@ func (c *Conn) WriteResponse(res *tcp.Response) error {
 
 	c.Fire(res)
 
-	if err := c.conn.SetWriteDeadline(time.Now().Add(core.ConnDeadline)); err != nil {
-		return err
-	}
-
-	return res.Write(c.conn)
+	return c.write([]byte(res.String()))
 }
 
 func (c *Conn) ReadResponse() (*tcp.Response, error) {
@@ -464,4 +457,32 @@ func readResponse(conn net.Conn, reader *bufio.Reader) (*tcp.Response, error) {
 		return nil, err
 	}
 	return tcp.ReadResponse(reader)
+}
+
+// write sends one whole RTSP message or interleaved RTP batch.
+// A failed or short write leaves part of a message on the wire. Anything sent
+// after it would be read by the peer as the missing tail and break its framing,
+// so the connection is closed instead.
+func (c *Conn) write(b []byte) error {
+	return c.writeConn(c.conn, b)
+}
+
+func (c *Conn) writeConn(conn net.Conn, b []byte) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+
+	err := conn.SetWriteDeadline(time.Now().Add(core.ConnDeadline))
+
+	if err == nil {
+		var n int
+		n, err = conn.Write(b)
+		if err == nil && n < len(b) {
+			err = io.ErrShortWrite
+		}
+	}
+
+	if err != nil {
+		_ = conn.Close()
+	}
+	return err
 }

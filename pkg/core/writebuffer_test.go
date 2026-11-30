@@ -10,6 +10,31 @@ import (
 	"time"
 )
 
+func TestWriteBufferCloseUnblocksWriteTo(t *testing.T) {
+	wb := NewWriteBuffer(nil)
+	returned := make(chan struct{})
+	go func() {
+		_, _ = wb.WriteTo(&OnceBuffer{})
+		close(returned)
+	}()
+
+	select {
+	case <-returned:
+		t.Fatal("WriteTo returned before Close")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	if err := wb.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-returned:
+	case <-time.After(time.Second):
+		t.Fatal("WriteTo did not unblock after Close")
+	}
+}
+
 func TestWriteBufferCloseBeforeWriteTo(t *testing.T) {
 	w := NewWriteBuffer(nil)
 	_, _ = w.Write([]byte("init"))
