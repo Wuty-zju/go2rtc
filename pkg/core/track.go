@@ -27,16 +27,31 @@ func NewReceiver(media *Media, codec *Codec) *Receiver {
 		Media: media,
 	}
 	r.Input = func(packet *Packet) {
-		r.mu.Lock()
-		r.Bytes += len(packet.Payload)
-		r.Packets++
-		childs := r.childs
-		r.mu.Unlock()
-		for _, child := range childs {
-			child.Input(packet)
-		}
+		r.writeRTP(packet, nil)
 	}
 	return r
+}
+
+// WriteRTPIfCurrent delivers to the fan-out snapshot of a live WatchChildren
+// interval. It returns false if the last subscriber left before the snapshot.
+func (r *Receiver) WriteRTPIfCurrent(packet *Packet, interval <-chan struct{}) bool {
+	return interval != nil && r.writeRTP(packet, interval)
+}
+
+func (r *Receiver) writeRTP(packet *Packet, interval <-chan struct{}) bool {
+	r.mu.Lock()
+	if interval != nil && (r.watch == nil || r.watch.changed != interval || len(r.childs) == 0) {
+		r.mu.Unlock()
+		return false
+	}
+	r.Bytes += len(packet.Payload)
+	r.Packets++
+	childs := r.childs
+	r.mu.Unlock()
+	for _, child := range childs {
+		child.Input(packet)
+	}
+	return true
 }
 
 // Deprecated: should be removed

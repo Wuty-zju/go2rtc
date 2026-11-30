@@ -2,6 +2,7 @@ package core
 
 import (
 	"sync"
+	"time"
 
 	"github.com/pion/rtp"
 )
@@ -31,8 +32,47 @@ type Node struct {
 	childs   []*Node
 	parent   *Node
 	keyframe func()
+	watch    *childWatch
 
 	mu sync.Mutex
+}
+
+type childWatch struct {
+	since   time.Time
+	changed chan struct{}
+}
+
+// WatchChildren observes intervals during which the node has at least one child.
+// A zero start means idle. The channel closes when the interval ends, even if
+// another starts before the caller wakes. Existing children are dated from the first watch.
+func (n *Node) WatchChildren() (time.Time, <-chan struct{}) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.watch == nil {
+		n.watch = &childWatch{}
+		if len(n.childs) != 0 {
+			n.watch.since = time.Now()
+		}
+	}
+	if n.watch.changed == nil {
+		n.watch.changed = make(chan struct{})
+	}
+	return n.watch.since, n.watch.changed
+}
+
+// Called with mu held when the first child joins or the last one leaves.
+func (n *Node) childrenActive(active bool) {
+	if w := n.watch; w != nil {
+		if active {
+			w.since = time.Now()
+		} else {
+			w.since = time.Time{}
+		}
+		if w.changed != nil {
+			close(w.changed)
+			w.changed = nil
+		}
+	}
 }
 
 func (n *Node) WithParent(parent *Node) *Node {
@@ -50,6 +90,9 @@ func (n *Node) AppendChild(child *Node) {
 	child.parent = n
 	child.mu.Unlock()
 	n.childs = childs
+	if len(childs) == 1 {
+		n.childrenActive(true)
+	}
 	n.mu.Unlock()
 }
 
@@ -61,6 +104,9 @@ func (n *Node) RemoveChild(child *Node) {
 			copy(childs, n.childs[:i])
 			copy(childs[i:], n.childs[i+1:])
 			n.childs = childs
+			if len(childs) == 0 {
+				n.childrenActive(false)
+			}
 			break
 		}
 	}
@@ -94,6 +140,9 @@ func MoveNode(dst, src *Node) {
 	src.mu.Lock()
 	childs := src.childs
 	src.childs = nil
+	if len(childs) != 0 {
+		src.childrenActive(false)
+	}
 	src.mu.Unlock()
 
 	dst.mu.Lock()
@@ -107,6 +156,9 @@ func MoveNode(dst, src *Node) {
 			merged = append(merged, child)
 		}
 		child.mu.Unlock()
+	}
+	if len(dst.childs) == 0 && len(merged) != 0 {
+		dst.childrenActive(true)
 	}
 	dst.childs = merged
 	dst.mu.Unlock()
