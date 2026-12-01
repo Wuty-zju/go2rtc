@@ -53,7 +53,7 @@ func TestPtimeOptions(t *testing.T) {
 func TestPtimeProbeRejectsIncompatibleAudio(t *testing.T) {
 	for _, packet := range []*Packet{{CodecID: codecPCMA, Payload: []byte{1}}, {CodecID: codecOPUS, Payload: []byte{0x10, 1}}} {
 		client := &Client{Conn: &opusWire{packets: []*Packet{packet}}, key: make([]byte, 32)}
-		if _, err := probe(client, true, 1, true); err == nil || !strings.Contains(err.Error(), "ptime") || errors.Is(err, io.EOF) {
+		if _, err := probe(client, true, true); err == nil || !strings.Contains(err.Error(), "ptime") || errors.Is(err, io.EOF) {
 			t.Fatal("audio was not rejected during its probe", err)
 		}
 	}
@@ -116,33 +116,33 @@ func TestPtimeAllowsFirmwareWithoutSequenceNumbers(t *testing.T) {
 }
 
 func TestPtimeOnBothLensOutputs(t *testing.T) {
-	wire := &opusWire{packets: []*Packet{{CodecID: codecOPUS, Payload: []byte{0xb9, 1, 2}}}}
-	client := &Client{Conn: wire, key: make([]byte, 32)}
-	video := &core.Media{Kind: core.KindVideo, Direction: core.DirectionRecvonly, Codecs: []*core.Codec{{Name: core.CodecH265}}}
+	c := &camera{opus20: new(opus20Clock)}
 	mic := &core.Media{Kind: core.KindAudio, Direction: core.DirectionRecvonly, Codecs: []*core.Codec{{Name: core.CodecOpus, ClockRate: 48000}}}
-	p := &Producer{Connection: core.Connection{Medias: []*core.Media{video, video.Clone(), mic}}, client: client, opus20: true}
-	var pair LensPair
-	var output [2][]*core.Packet
-	for i := range 2 {
-		v, err := pair.open(i, func() (*Producer, error) { return p, nil })
-		if err != nil {
-			t.Fatal(err)
+	var output [3][]*core.Packet
+	for i := range output {
+		lens := &c.lenses[i%2]
+		if lens.views == nil {
+			lens.views = make(map[*view]struct{})
 		}
+		v := &view{camera: c, index: i % 2, opus20: i < 2, running: true}
+		lens.views[v] = struct{}{}
 		r, err := v.GetTrack(mic, mic.Codecs[0])
 		if err != nil {
 			t.Fatal(err)
 		}
-		r.Input = func(packet *core.Packet) { output[i] = append(output[i], packet) }
-		v.state.Store(lensWaitKey)
+		r.Input = func(pkt *core.Packet) { output[i] = append(output[i], pkt) }
 	}
-	if err := p.Start(); !errors.Is(err, io.EOF) {
-		t.Fatal(err)
-	}
-	for _, packets := range output {
+	var ts uint32
+	c.receive(&Packet{CodecID: codecOPUS, Payload: []byte{0xb9, 1, 2}}, &ts)
+	for _, packets := range output[:2] {
 		if len(packets) != 2 || packets[1].Timestamp-packets[0].Timestamp != 960 || packets[0].Payload[1] != 1 || packets[1].Payload[1] != 2 {
 			t.Fatal("both original frames must reach each lens on the 20 ms clock", packets)
 		}
 	}
+	if len(output[2]) != 1 || !slices.Equal(output[2][0].Payload, []byte{0xb9, 1, 2}) {
+		t.Fatal("native view lost the original packet")
+	}
+
 }
 
 // A continuing subscriber sees the replacement producer on the same RTP timeline.

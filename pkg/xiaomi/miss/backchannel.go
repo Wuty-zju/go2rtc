@@ -11,86 +11,37 @@ import (
 	"github.com/pion/rtp"
 )
 
-func (v *Producer) AddTrack(media *core.Media, _ *core.Codec, track *core.Receiver) error {
-	v.speakerMu.Lock()
-	defer v.speakerMu.Unlock()
-	p := v
-	if v.speakerOwner != nil {
-		p = v.speakerOwner
-	}
-	if v.stopped.Load() || p.stopped.Load() {
+func (p *Producer) AddTrack(media *core.Media, _ *core.Codec, track *core.Receiver) error {
+	p.tracks.Lock()
+	defer p.tracks.Unlock()
+	if p.stopped.Load() {
 		return fmt.Errorf("miss: producer is stopped")
 	}
 	if track.Codec.Name != core.CodecPCMA && track.Codec.Name != core.CodecOpus {
 		return fmt.Errorf("miss: unsupported speaker codec %s", track.Codec.Name)
 	}
-	v.Senders = slices.DeleteFunc(v.Senders, func(sender *core.Sender) bool { return sender.State() == "closed" })
-
+	p.Senders = slices.DeleteFunc(p.Senders, func(s *core.Sender) bool { return s.State() == "closed" })
 	sender := core.NewSender(media, track.Codec)
-
-	var buf []byte
 	write := func(codec uint32, payload []byte) {
 		if err := p.client.WriteAudio(codec, payload); err != nil {
-			_ = p.client.Conn.Close() // Wake the media reader and reconnect.
+			_ = p.client.Conn.Close()
 			return
 		}
-		v.Send += len(payload)
+		p.tracks.Lock()
+		p.Send += len(payload)
+		p.tracks.Unlock()
 	}
-	switch track.Codec.Name {
-	case core.CodecPCMA:
-		if p.client.SpeakerCodec() == codecPCM {
-			dst := &core.Codec{Name: core.CodecPCML, ClockRate: 8000}
-			transcode := pcm.Transcode(dst, track.Codec)
-
-			sender.Handler = func(pkt *rtp.Packet) {
-				buf = append(buf, transcode(pkt.Payload)...)
-				const size = 2 * 8000 * 0.040 // 16bit 40ms
-				for len(buf) >= size {
-					write(codecPCM, buf[:size])
-					buf = buf[size:]
-				}
-			}
-		} else {
-			sender.Handler = func(pkt *rtp.Packet) {
-				buf = append(buf, pkt.Payload...)
-				const size = 8000 * 0.040 // 8bit 40 ms
-				for len(buf) >= size {
-					write(codecPCMA, buf[:size])
-					buf = buf[size:]
-				}
-			}
-		}
-	case core.CodecOpus:
-		if p.client.SpeakerCodec() == codecOPUS {
-			sender.Handler = func(pkt *rtp.Packet) {
-				if buf == nil {
-					buf = pkt.Payload
-				} else {
-					// convert two 20ms to one 40ms
-					buf = opus.JoinFrames(buf, pkt.Payload)
-					write(codecOPUS, buf)
-					buf = nil
-				}
-			}
-		} else {
-			sender.Handler = func(pkt *rtp.Packet) {
-				write(codecOPUS, pkt.Payload)
-			}
-		}
-	}
-
-	handler := sender.Handler
-	sender.Handler = func(packet *rtp.Packet) {
+	var handle core.HandlerFunc
+	sender.Handler = func(pkt *core.Packet) {
 		p.speakerMu.Lock()
 		defer p.speakerMu.Unlock()
-		if v.stopped.Load() || p.stopped.Load() || len(packet.Payload) == 0 {
+		if p.stopped.Load() || len(pkt.Payload) == 0 {
 			return
 		}
 		idle := time.Since(p.speakerTime) >= time.Second
 		if p.speaker != sender && !idle {
 			return
 		}
-		// The idle timer may not have stopped the physical device yet.
 		if p.speaker == nil {
 			if err := p.client.StartSpeaker(); err != nil {
 				_ = p.client.Conn.Close()
@@ -98,10 +49,10 @@ func (v *Producer) AddTrack(media *core.Media, _ *core.Codec, track *core.Receiv
 			}
 		}
 		if p.speaker != sender || idle {
-			buf = nil // Discard partial audio when a talk session changes.
+			handle = p.client.speakerHandler(track.Codec, write)
 			p.speaker = sender
 		}
-		handler(packet)
+		handle(pkt)
 		p.speakerTime = time.Now()
 		if p.speakerTimer == nil {
 			p.speakerTimer = time.AfterFunc(time.Second, p.stopSpeaker)
@@ -109,9 +60,8 @@ func (v *Producer) AddTrack(media *core.Media, _ *core.Codec, track *core.Receiv
 			p.speakerTimer.Reset(time.Second)
 		}
 	}
-
 	sender.HandleRTP(track)
-	v.Senders = append(v.Senders, sender)
+	p.Senders = append(p.Senders, sender)
 	return nil
 }
 
@@ -130,4 +80,54 @@ func (p *Producer) stopSpeaker() {
 		_ = p.client.Conn.Close()
 	}
 	p.speaker = nil
+}
+
+func (c *Client) speakerHandler(codec *core.Codec, write func(uint32, []byte)) core.HandlerFunc {
+	switch codec.Name {
+	case core.CodecPCMA:
+		var buf []byte
+
+		if c.SpeakerCodec() == codecPCM {
+			dst := &core.Codec{Name: core.CodecPCML, ClockRate: 8000}
+			transcode := pcm.Transcode(dst, codec)
+
+			return func(pkt *rtp.Packet) {
+				buf = append(buf, transcode(pkt.Payload)...)
+				const size = 2 * 8000 * 0.040 // 16bit 40ms
+				for len(buf) >= size {
+					write(codecPCM, buf[:size])
+					buf = buf[size:]
+				}
+			}
+		} else {
+			return func(pkt *rtp.Packet) {
+				buf = append(buf, pkt.Payload...)
+				const size = 8000 * 0.040 // 8bit 40 ms
+				for len(buf) >= size {
+					write(codecPCMA, buf[:size])
+					buf = buf[size:]
+				}
+			}
+		}
+	case core.CodecOpus:
+		if c.SpeakerCodec() == codecOPUS {
+			var buf []byte
+			return func(pkt *rtp.Packet) {
+				if buf == nil {
+					buf = pkt.Payload
+				} else {
+					// convert two 20ms to one 40ms
+					buf = opus.JoinFrames(buf, pkt.Payload)
+					write(codecOPUS, buf)
+					buf = nil
+				}
+			}
+		} else {
+			return func(pkt *rtp.Packet) {
+				write(codecOPUS, pkt.Payload)
+			}
+		}
+	}
+
+	return nil
 }

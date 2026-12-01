@@ -55,14 +55,15 @@ func (w *speakerWire) WritePacket(_, data []byte) error {
 	w.packets = append(w.packets, bytes.Clone(data))
 	return nil
 }
-func (w *speakerWire) Close() error { w.once.Do(func() { close(w.closed) }); return nil }
+func (*speakerWire) SetDeadline(time.Time) error { return nil }
+func (w *speakerWire) Close() error              { w.once.Do(func() { close(w.closed) }); return nil }
 func sharedSpeaker(t *testing.T, inputs int) (*Producer, *speakerWire) {
 	t.Helper()
 	wire := &speakerWire{closed: make(chan struct{})}
 	client := &Client{Conn: wire, key: make([]byte, 32), model: "xiaomi.camera.082ac1"}
 	codec := &core.Codec{Name: core.CodecPCMA, ClockRate: 8000}
 	media := &core.Media{Kind: core.KindAudio, Direction: core.DirectionSendonly, Codecs: []*core.Codec{codec}}
-	p := &Producer{Connection: core.Connection{Transport: client}, client: client, dual: true}
+	p := &Producer{Connection: core.Connection{Transport: client}, client: client}
 	t.Cleanup(func() { _ = p.Stop() })
 	for range inputs {
 		if err := p.AddTrack(media, codec, core.NewReceiver(nil, codec)); err != nil {
@@ -219,7 +220,6 @@ func TestSpeakerStopJoinsBlockedWriter(t *testing.T) {
 
 func TestSingleSpeakerActivityLifecycle(t *testing.T) {
 	p, wire := sharedSpeaker(t, 0)
-	p.dual = false
 	p.client.model = "chuangmi.camera.81ac1"
 	codec := &core.Codec{Name: core.CodecOpus, ClockRate: 48000, Channels: 2}
 	media := &core.Media{Kind: core.KindAudio, Direction: core.DirectionSendonly, Codecs: []*core.Codec{codec}}
@@ -276,23 +276,20 @@ func TestSpeakerTakeoverBeforeIdleTimerRuns(t *testing.T) {
 }
 
 func TestPairedViewsShareSpeaker(t *testing.T) {
-	camera, wire := sharedSpeaker(t, 0)
-	video := &core.Media{Kind: core.KindVideo, Direction: core.DirectionRecvonly, Codecs: []*core.Codec{{Name: core.CodecH265}}}
+	wire := &speakerWire{closed: make(chan struct{})}
+	c := &camera{client: &Client{Conn: wire, key: make([]byte, 32)}, pool: new(Cameras), done: make(chan struct{})}
 	speaker := &core.Media{Kind: core.KindAudio, Direction: core.DirectionSendonly, Codecs: []*core.Codec{{Name: core.CodecPCMA, ClockRate: 8000}}}
-	camera.Medias = []*core.Media{video, video.Clone(), speaker}
-	var pair LensPair
-	var views []*lens
-	for _, channel := range []int{1, 0} {
-		v, err := pair.open(channel, func() (*Producer, error) { return camera, nil })
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err = v.AddTrack(speaker, speaker.Codecs[0], core.NewReceiver(nil, speaker.Codecs[0])); err != nil {
+	var views []*view
+	for _, i := range []int{1, 0} {
+		v := &view{camera: c, index: i, done: make(chan struct{})}
+		c.lenses[i].views = map[*view]struct{}{v: {}}
+		if err := v.AddTrack(speaker, speaker.Codecs[0], core.NewReceiver(nil, speaker.Codecs[0])); err != nil {
 			t.Fatal(err)
 		}
 		views = append(views, v)
 		t.Cleanup(func() { _ = v.Stop() })
 	}
+
 	send := func(i int) {
 		views[i].Senders[0].Handler(&core.Packet{Payload: bytes.Repeat([]byte{byte(i + 1)}, 320)})
 	}
@@ -305,10 +302,6 @@ func TestPairedViewsShareSpeaker(t *testing.T) {
 		t.Fatal("competing view used the physical speaker")
 	}
 	_ = views[0].Stop()
-	camera.speakerMu.Lock()
-	camera.speakerTime = time.Now().Add(-2 * time.Second)
-	camera.speakerMu.Unlock()
-	camera.stopSpeaker()
 	send(1)
 	if wire.starts != 2 || wire.stops != 1 || len(wire.packets) != 2 {
 		t.Fatal("remaining view did not reacquire the released speaker")

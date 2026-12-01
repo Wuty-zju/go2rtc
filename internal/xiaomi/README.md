@@ -81,33 +81,21 @@ input starts it again. Concurrent inputs are not mixed.
 
 ## Shared dual camera
 
-For the verified `xiaomi.camera.082ac1`, declare the ordinary primary URL and
-reference its stream from the second channel with `reuse`:
+The two lenses of a cloud-configured `xiaomi.camera.082ac1` can share a MISS
+TCP connection. Configure both with their usual Xiaomi URLs. Select the
+second lens with `channel=2`.
 
 ```yaml
 streams:
-  primary: xiaomi://USER:cn@CAMERA?did=DID&model=xiaomi.camera.082ac1&subtype=3
-  secondary: xiaomi://USER:cn@CAMERA?did=DID&model=xiaomi.camera.082ac1&subtype=3&channel=2&reuse=primary
+  dome: xiaomi://USER:cn@CAMERA?did=DID&model=xiaomi.camera.082ac1&subtype=3
+  bullet: xiaomi://USER:cn@CAMERA?did=DID&model=xiaomi.camera.082ac1&subtype=3&channel=2
 ```
 
-This opens one device connection with two video tracks, a shared microphone and
-one speaker. Either outlet can use the same activity-based speaker described
-above; the first active input owns it until it becomes idle.
-
-The secondary URL must identify the same account, region and device. Omitted
-options inherit the primary's settings; explicit options must match. No local
-RTSP service is required for reuse: the secondary consumes the primary Stream
-through the existing media graph. Existing FFmpeg sources on the primary remain
-available to the secondary.
-
-Declare both streams before startup. Changing their reuse relationship through
-the API requires restarting go2rtc; an active single-track device connection is
-not silently upgraded. Sources without a reuse declaration retain their normal
-single-channel behavior. Other dual camera models are not yet verified.
-
-Protocol media IDs `0` and `1` distinguish video channels; they do not name the
-physical lenses. The earlier `channel=all` and explicit RTSP selection remain
-available for compatibility with existing configurations.
+When migrating from the fork's named `reuse` option, copy any inherited audio,
+quality, transport and packet-time settings to the second URL and remove
+`reuse`. Replace a previous `channel=all` stream with the two URLs above.
+Each lens can select its own packet time. Automatic transport uses the shared
+path when the camera negotiates CS2/TCP.
 
 ## Native Opus packet time
 

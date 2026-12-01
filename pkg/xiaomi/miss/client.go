@@ -150,13 +150,6 @@ const (
 )
 
 func (c *Client) StartMedia(channel, quality, audio string) error {
-	if channel == "all" && c.model != "xiaomi.camera.082ac1" {
-		return fmt.Errorf("miss: dual-lens streaming is not verified for %s", c.model)
-	}
-	return c.startMedia(channel, quality, audio, channel == "all")
-}
-
-func (c *Client) startMedia(channel, quality, audio string, dual bool) error {
 	if audio == "" {
 		audio = "1"
 	}
@@ -184,6 +177,19 @@ func (c *Client) startMedia(channel, quality, audio string, dual bool) error {
 		)
 	}
 
+	quality = c.quality(quality)
+
+	data := binary.BigEndian.AppendUint32(nil, cmdVideoStart)
+	switch channel {
+	case "", "0":
+		data = fmt.Appendf(data, `{"videoquality":%s,"enableaudio":%s}`, quality, audio)
+	default:
+		data = fmt.Appendf(data, `{"videoquality":-1,"videoquality2":%s,"enableaudio":%s}`, quality, audio)
+	}
+	return c.WriteCommand(data)
+}
+
+func (c *Client) quality(quality string) string {
 	// 0 - auto, 1 - sd, 2 - hd, default - hd
 	switch quality {
 	case "", "hd":
@@ -202,16 +208,12 @@ func (c *Client) startMedia(channel, quality, audio string, dual bool) error {
 		quality = "0"
 	}
 
+	return quality
+}
+
+func (c *Client) startBoth(primary, secondary, audio string) error {
 	data := binary.BigEndian.AppendUint32(nil, cmdVideoStart)
-	switch {
-	case dual:
-		data = fmt.Appendf(data, `{"videoquality":%s,"videoquality2":%s,"enableaudio":%s}`, quality, quality, audio)
-	case channel == "" || channel == "0":
-		data = fmt.Appendf(data, `{"videoquality":%s,"enableaudio":%s}`, quality, audio)
-	default:
-		data = fmt.Appendf(data, `{"videoquality":-1,"videoquality2":%s,"enableaudio":%s}`, quality, audio)
-	}
-	return c.WriteCommand(data)
+	return c.WriteCommand(fmt.Appendf(data, `{"videoquality":%s,"videoquality2":%s,"enableaudio":%s}`, primary, secondary, audio))
 }
 
 func (c *Client) StopMedia() error {
@@ -311,12 +313,6 @@ type Packet struct {
 	//TimestampS uint32
 	//Reserved uint32
 	Payload []byte
-}
-
-// videoChannel is observed on xiaomi.camera.082ac1 MISS video packets.
-// It is only used by the explicitly selected dual-lens mode.
-func (p *Packet) videoChannel() byte {
-	return byte(p.Flags >> 24 & 1)
 }
 
 func (p *Packet) SampleRate() uint32 {
