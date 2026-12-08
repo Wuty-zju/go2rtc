@@ -37,10 +37,12 @@ const (
 
 // Playback state is protected by mux.mu. last is the time handed to this video track.
 type lensPlayback struct {
-	tracks  sync.Mutex // this Producer's receivers and delivery; independent of the device reader
-	state   int
-	last    uint64
-	rewound bool
+	tracks   sync.Mutex // this Producer's receivers and delivery; independent of the device reader
+	receiver *core.Receiver
+	managed  bool // Stream calls StopUnusedTracks after matching or removing consumers
+	state    int
+	last     uint64
+	rewound  bool
 }
 
 func (c *Client) lensSubscription() *muxClient {
@@ -129,12 +131,37 @@ func (s *muxClient) awaitPicture() {
 	}
 }
 
+func (s *muxClient) updateVideoDemand() {
+	v := s.video
+	if !v.managed || v.receiver == nil || v.state < lensRunning {
+		return
+	}
+	if len(v.receiver.Senders()) != 0 {
+		s.awaitPicture()
+		return
+	}
+	if v.state >= lensWaiting {
+		v.state = lensRunning
+		v.last, v.rewound = 0, false
+		_ = s.setDeadline(time.Time{})
+		if _, playing := s.mux.videoDemand(s.channel); !playing {
+			l := &s.mux.lenses.video[s.channel]
+			l.last, l.recovered, l.recovery = 0, false, time.Time{}
+		}
+		s.mux.finishRecovery(s.channel ^ 1)
+	}
+}
+
 func (m *mux) videoDemand(ch uint8) (waiting, playing bool) {
 	for _, c := range m.clients {
-		if c.channel != ch || c.video == nil {
+		v := c.video
+		if c.channel != ch || v == nil {
 			continue
 		}
-		switch c.video.state {
+		if v.managed && v.receiver != nil && v.state >= lensRunning && len(v.receiver.Senders()) == 0 {
+			continue
+		}
+		switch v.state {
 		case lensProbing, lensWaiting:
 			waiting = true
 		case lensPlaying:

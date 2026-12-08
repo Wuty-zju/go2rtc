@@ -154,13 +154,27 @@ func (p *Producer) GetTrack(m *core.Media, codec *core.Codec) (*core.Receiver, e
 		if s.isClosed() {
 			return nil, io.EOF
 		}
-		s.mux.mu.Lock()
-		defer s.mux.mu.Unlock()
-		if codec.IsVideo() {
-			s.awaitPicture()
+		r, err := p.Connection.GetTrack(m, codec)
+		if err == nil && codec.IsVideo() {
+			s.mux.mu.Lock()
+			s.video.receiver = r
+			if !s.video.managed {
+				s.awaitPicture()
+			}
+			s.mux.mu.Unlock()
 		}
+		return r, err
 	}
 	return p.Connection.GetTrack(m, codec)
+}
+
+func (p *Producer) StopUnusedTracks() {
+	if s := p.client.lensSubscription(); s != nil {
+		s.mux.mu.Lock()
+		s.video.managed = true
+		s.updateVideoDemand()
+		s.mux.mu.Unlock()
+	}
 }
 
 func (p *Producer) MarshalJSON() ([]byte, error) {
@@ -177,17 +191,15 @@ func (p *Producer) Start() error {
 	var audioTS uint32
 	sub := p.client.lensSubscription()
 	if sub != nil {
-		sub.video.tracks.Lock()
 		sub.mux.mu.Lock()
 		sub.video.state = lensRunning
-		for _, r := range p.Receivers {
-			if r.Codec.IsVideo() {
-				sub.awaitPicture()
-			}
+		if sub.video.managed {
+			sub.updateVideoDemand()
+		} else if sub.video.receiver != nil {
+			sub.awaitPicture()
 		}
 		sub.mux.finishRecovery(sub.channel ^ 1)
 		sub.mux.mu.Unlock()
-		sub.video.tracks.Unlock()
 	}
 
 	for {

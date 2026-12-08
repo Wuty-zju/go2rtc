@@ -521,7 +521,9 @@ func (s *muxClient) readPacket() (*Packet, error) {
 
 		pkt, retry, err := s.waitPacket(deadline, ch)
 		if errors.Is(err, os.ErrDeadlineExceeded) && s.video != nil {
-			_ = s.detach(true)
+			if detached, _ := s.detach(ch); !detached {
+				continue
+			}
 		}
 		if !retry {
 			return pkt, err
@@ -558,20 +560,27 @@ func (s *muxClient) waitPacket(deadline time.Time, ch <-chan struct{}) (*Packet,
 	}
 }
 
-func (s *muxClient) close() error { return s.detach(false) }
+func (s *muxClient) close() error {
+	_, err := s.detach(nil)
+	return err
+}
 
-func (s *muxClient) detach(retry bool) error {
+func (s *muxClient) detach(expired <-chan struct{}) (bool, error) {
+	m := s.mux
+	m.mu.Lock()
+	if expired != nil {
+		s.updateVideoDemand()
+	}
 	s.mu.Lock()
-	if s.closed {
+	if s.closed || (expired != nil && expired != s.deadlineCh) {
 		s.mu.Unlock()
-		return nil
+		m.mu.Unlock()
+		return false, nil
 	}
 	s.closed = true
 	close(s.done)
 	s.mu.Unlock()
 
-	m := s.mux
-	m.mu.Lock()
 	for i, cur := range m.clients {
 		if cur == s {
 			m.clients = append(m.clients[:i], m.clients[i+1:]...)
@@ -585,7 +594,7 @@ func (s *muxClient) detach(retry bool) error {
 			l.last, l.recovered, l.recovery = 0, false, time.Time{}
 		}
 		s.video.state = lensIdle
-		if retry && !waiting && !playing {
+		if expired != nil && !waiting && !playing {
 			l.retry = true
 		}
 		m.finishRecovery(s.channel ^ 1)
@@ -598,5 +607,5 @@ func (s *muxClient) detach(retry bool) error {
 	}
 	m.mu.Unlock()
 
-	return m.closeUnderlying(client, doStop, onClose)
+	return true, m.closeUnderlying(client, doStop, onClose)
 }
