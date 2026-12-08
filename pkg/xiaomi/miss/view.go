@@ -19,7 +19,6 @@ type view struct {
 	done         chan struct{}
 	err          error
 	running      bool
-	hasPicture   bool
 	pictureTimer *time.Timer
 }
 
@@ -58,9 +57,10 @@ func (v *view) GetTrack(m *core.Media, codec *core.Codec) (*core.Receiver, error
 	if v.err != nil {
 		return nil, v.err
 	}
+	wait := v.running && codec.IsVideo() && !v.hasVideoTrack()
 	r, err := v.Connection.GetTrack(m, codec)
-	if v.running && err == nil {
-		v.awaitPicture(codec)
+	if wait && err == nil {
+		v.awaitPicture()
 	}
 	return r, err
 }
@@ -68,10 +68,10 @@ func (v *view) GetTrack(m *core.Media, codec *core.Codec) (*core.Receiver, error
 func (v *view) Start() error {
 	c := v.camera
 	c.mu.Lock()
-	v.running = true
-	for _, r := range v.Receivers {
-		v.awaitPicture(r.Codec)
+	if !v.running && v.err == nil && v.hasVideoTrack() {
+		v.awaitPicture()
 	}
+	v.running = true
 	c.finishRecovery(1 - v.index)
 	c.mu.Unlock()
 	select {
@@ -82,11 +82,12 @@ func (v *view) Start() error {
 	}
 }
 
-// Tracks can be attached before or after playback starts.
-func (v *view) awaitPicture(codec *core.Codec) {
-	if !codec.IsVideo() || v.hasPicture || v.pictureTimer != nil || v.err != nil {
-		return
-	}
+func (v *view) hasVideoTrack() bool {
+	return slices.ContainsFunc(v.Receivers, func(r *core.Receiver) bool { return r.Codec.IsVideo() })
+}
+
+// The first selected video track can arrive before or after Start.
+func (v *view) awaitPicture() {
 	v.pictureTimer = time.AfterFunc(15*time.Second, func() {
 		c := v.camera
 		c.mu.Lock()
@@ -257,7 +258,6 @@ func (v *view) deliver(name string, p *core.Packet, video, key bool) bool {
 			if !key {
 				return false
 			}
-			v.hasPicture = true
 			v.pictureTimer.Stop()
 			v.pictureTimer = nil
 		}

@@ -191,10 +191,7 @@ func (c *camera) receive(p *Packet, audioTS *uint32) {
 	now := time.Now()
 	for i := range c.lenses {
 		l := &c.lenses[i]
-		if !l.recovery.IsZero() && now.After(l.recovery) {
-			if c.finishRecovery(i) { // a completed probe may not have selected video
-				continue
-			}
+		if !l.recovery.IsZero() && now.After(l.recovery) && !c.finishRecovery(i) {
 			c.retire(errors.New("xiaomi: original lens stalled on expansion"), false)
 			return
 		}
@@ -211,7 +208,9 @@ func (c *camera) receive(p *Packet, audioTS *uint32) {
 		return
 	}
 	key := false
+	lenses := c.lenses[:]
 	if video {
+		lenses = lenses[index : index+1]
 		if l.codec == nil {
 			l.codec = p.lensCodec(rt.Payload)
 		}
@@ -227,14 +226,14 @@ func (c *camera) receive(p *Packet, audioTS *uint32) {
 	} else if c.audio == nil {
 		c.audio = p.audioCodec()
 	}
-	for i := range c.lenses {
-		l := &c.lenses[i]
+	for i := range lenses {
+		l := &lenses[i]
 		if l.ready != nil && l.codec != nil && (c.audio != nil || c.id.audio == "0") {
 			close(l.ready)
 			l.ready = nil
 		}
 
-		if video && (i != index || !l.accept(p.Timestamp, key, now)) {
+		if video && !l.accept(p.Timestamp, key, now) {
 			continue
 		}
 		delivered := false
@@ -250,8 +249,8 @@ func (c *camera) receive(p *Packet, audioTS *uint32) {
 			}
 			l.last = p.Timestamp
 			if key {
-				c.finishRecovery(i)
-				c.finishRecovery(1 - i)
+				c.finishRecovery(index)
+				c.finishRecovery(1 - index)
 			}
 		}
 	}
@@ -264,22 +263,18 @@ func (p *Packet) lensCodec(avcc []byte) *core.Codec {
 		return nil
 	}
 	if p.CodecID == codecH265 {
-		v, s, pp := h265.GetParameterSet(codec.FmtpLine)
-		if len(v) == 0 || len(s) == 0 || len(pp) == 0 {
-			return nil
+		if v, s, pp := h265.GetParameterSet(codec.FmtpLine); len(v) != 0 && len(s) != 0 && len(pp) != 0 {
+			return codec
 		}
-	} else {
-		s, pp := h264.GetParameterSet(codec.FmtpLine)
-		if len(s) == 0 || len(pp) == 0 {
-			return nil
-		}
+	} else if s, pp := h264.GetParameterSet(codec.FmtpLine); len(s) != 0 && len(pp) != 0 {
+		return codec
 	}
-	return codec
+	return nil
 }
 
 func (l *lens) hasPlayingVideo() bool {
 	for v := range l.views {
-		if v.hasPicture {
+		if v.running && v.pictureTimer == nil && v.hasVideoTrack() {
 			return true
 		}
 	}
