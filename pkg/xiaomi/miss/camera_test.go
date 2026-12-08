@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
-	"github.com/stretchr/testify/require"
 )
 
 func TestLensExpansionRewind(t *testing.T) {
@@ -77,15 +76,21 @@ func TestSharedLensLifetime(t *testing.T) {
 		open := func(query string, lens uint32) (core.Producer, *core.Receiver) {
 			t.Helper()
 			u, err := url.Parse("xiaomi://user@camera?did=1&model=xiaomi.camera.082ac1&audio=0" + query)
-			require.NoError(t, err)
+			if err != nil {
+				t.Fatal(err)
+			}
 			// Deliver the camera's response when Dial waits for the media description.
 			time.AfterFunc(time.Millisecond, func() { picture(lens) })
 			p, err := cameras.Dial(u)
-			require.NoError(t, err)
+			if err != nil {
+				t.Fatal(err)
+			}
 			t.Cleanup(func() { _ = p.Stop() })
 			m := p.GetMedias()[0]
 			track, err := p.GetTrack(m, m.Codecs[0])
-			require.NoError(t, err)
+			if err != nil {
+				t.Fatal(err)
+			}
 			go p.Start()
 			synctest.Wait()
 			return p, track
@@ -95,21 +100,32 @@ func TestSharedLensLifetime(t *testing.T) {
 		picture(0)
 		secondary, track := open("&channel=2", 1)
 		picture(0) // the original recovers while the secondary is waiting for its first picture
-		require.Equal(t, 2, original.Packets)
+		if original.Packets != 2 {
+			t.Fatalf("original lens delivered %d pictures, want 2", original.Packets)
+		}
 		picture(1)
 		for range 2 {
 			time.Sleep(6 * time.Second)
 			picture(1)
 		}
-		require.Equal(t, 3, track.Packets)
-		require.NoError(t, primary.Stop())
-		require.Equal(t, 2, wire.writes, "only the two start commands should have been sent")
-		require.Zero(t, wire.closes)
+		if track.Packets != 3 {
+			t.Fatalf("second lens delivered %d pictures, want 3", track.Packets)
+		}
+		if err := primary.Stop(); err != nil {
+			t.Fatal(err)
+		}
+		if wire.writes != 2 || wire.closes != 0 {
+			t.Fatalf("first stop: %d commands, %d closes; want 2 and 0", wire.writes, wire.closes)
+		}
 		picture(1)
-		require.Equal(t, 4, track.Packets)
-		require.NoError(t, secondary.Stop())
-		require.Equal(t, 1, wire.closes)
-		_, active := cameras.active.Load(id)
-		require.False(t, active)
+		if track.Packets != 4 {
+			t.Fatalf("surviving lens delivered %d pictures, want 4", track.Packets)
+		}
+		if err := secondary.Stop(); err != nil {
+			t.Fatal(err)
+		}
+		if _, active := cameras.active.Load(id); wire.closes != 1 || active {
+			t.Fatalf("last stop: %d closes, camera registered: %v", wire.closes, active)
+		}
 	})
 }

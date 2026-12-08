@@ -5,7 +5,9 @@ import (
 	"encoding/hex"
 
 	"golang.org/x/crypto/chacha20"
+	"golang.org/x/crypto/curve25519"
 	"golang.org/x/crypto/nacl/box"
+	"golang.org/x/crypto/salsa20/salsa"
 )
 
 func GenerateKey() ([]byte, []byte, error) {
@@ -16,15 +18,23 @@ func GenerateKey() ([]byte, []byte, error) {
 	return public[:], private[:], err
 }
 
-func CalcSharedKey(devicePublicB64, clientPrivateB64 string) ([]byte, error) {
-	var sharedKey, publicKey, privateKey [32]byte
-	if _, err := hex.Decode(publicKey[:], []byte(devicePublicB64)); err != nil {
+func CalcSharedKey(devicePublic, clientPrivate string) ([]byte, error) {
+	publicKey, err := hex.DecodeString(devicePublic)
+	if err != nil {
 		return nil, err
 	}
-	if _, err := hex.Decode(privateKey[:], []byte(clientPrivateB64)); err != nil {
+	privateKey, err := hex.DecodeString(clientPrivate)
+	if err != nil {
 		return nil, err
 	}
-	box.Precompute(&sharedKey, &publicKey, &privateKey)
+	secret, err := curve25519.X25519(privateKey, publicKey)
+	if err != nil {
+		return nil, err
+	}
+
+	// Use the same HSalsa20 derivation as NaCl box.Precompute.
+	var sharedKey [32]byte
+	salsa.HSalsa20(&sharedKey, &[16]byte{}, (*[32]byte)(secret), &salsa.Sigma)
 	return sharedKey[:], nil
 }
 
