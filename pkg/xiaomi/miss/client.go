@@ -177,6 +177,19 @@ func (c *Client) StartMedia(channel, quality, audio string) error {
 		)
 	}
 
+	quality = c.quality(quality)
+
+	data := binary.BigEndian.AppendUint32(nil, cmdVideoStart)
+	switch channel {
+	case "", "0":
+		data = fmt.Appendf(data, `{"videoquality":%s,"enableaudio":%s}`, quality, audio)
+	default:
+		data = fmt.Appendf(data, `{"videoquality":-1,"videoquality2":%s,"enableaudio":%s}`, quality, audio)
+	}
+	return c.WriteCommand(data)
+}
+
+func (c *Client) quality(quality string) string {
 	// 0 - auto, 1 - sd, 2 - hd, default - hd
 	switch quality {
 	case "", "hd":
@@ -195,14 +208,12 @@ func (c *Client) StartMedia(channel, quality, audio string) error {
 		quality = "0"
 	}
 
+	return quality
+}
+
+func (c *Client) startBoth(primary, secondary, audio string) error {
 	data := binary.BigEndian.AppendUint32(nil, cmdVideoStart)
-	switch channel {
-	case "", "0":
-		data = fmt.Appendf(data, `{"videoquality":%s,"enableaudio":%s}`, quality, audio)
-	default:
-		data = fmt.Appendf(data, `{"videoquality":-1,"videoquality2":%s,"enableaudio":%s}`, quality, audio)
-	}
-	return c.WriteCommand(data)
+	return c.WriteCommand(fmt.Appendf(data, `{"videoquality":%s,"videoquality2":%s,"enableaudio":%s}`, primary, secondary, audio))
 }
 
 func (c *Client) StopMedia() error {
