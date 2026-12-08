@@ -1,8 +1,10 @@
 package streams
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -139,7 +141,24 @@ func (p *Producer) AddTrack(media *core.Media, codec *core.Codec, track *core.Re
 
 func (p *Producer) MarshalJSON() ([]byte, error) {
 	if conn := p.conn; conn != nil {
-		return json.Marshal(conn)
+		b, err := json.Marshal(conn)
+		if err != nil || b[0] != '{' || bytes.Contains(b, []byte(`"url":`)) {
+			return b, err
+		}
+
+		// go2rtc-client 0.4.0, used by Home Assistant, requires a "url" field
+		// for every producer in the /api/streams response. A missing field
+		// causes deserialization of the entire streams list to fail, preventing
+		// Home Assistant from opening even unrelated camera streams.
+		// https://github.com/home-assistant-libs/python-go2rtc-client/blob/0.4.0/go2rtc_client/models.py
+		b = b[:len(b)-1]
+		if len(b) > 1 {
+			b = append(b, ',')
+		}
+		u, _ := json.Marshal(p.url)
+		b = append(b, `"url":`...)
+		b = append(b, u...)
+		return append(b, '}'), nil
 	}
 	info := map[string]string{"url": p.url}
 	return json.Marshal(info)
@@ -210,6 +229,10 @@ func (p *Producer) reconnect(workerID, retry int) {
 		return
 	}
 
+	// Do not restore backchannel tracks from disconnected consumers.
+	// Otherwise a reconnect may reserve the camera speaker again.
+	p.pruneSenders()
+
 	for _, media := range conn.GetMedias() {
 		switch media.Direction {
 		case core.DirectionRecvonly:
@@ -249,9 +272,40 @@ func (p *Producer) reconnect(workerID, retry int) {
 	go p.worker(conn, workerID)
 }
 
-func (p *Producer) stop() {
+// pruneSenders forgets backchannel tracks that no longer have downstream senders.
+// The producer may outlive the consumer, for example during continuous recording.
+// Caller holds p.mu.
+func (p *Producer) pruneSenders() {
+	p.senders = slices.DeleteFunc(p.senders, func(track *core.Receiver) bool {
+		return len(track.Senders()) == 0
+	})
+}
+
+// stopUnused checks and stops the producer under the same lock as reconnect,
+// which can replace receivers and restore backchannel tracks.
+func (p *Producer) stopUnused() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+
+	// Clean up disconnected microphones even if the stream still has viewers.
+	p.pruneSenders()
+
+	// TODO: Replace this workaround with proper track lifecycle management.
+	// Currently used to release unused RTSP backchannel sessions.
+	if conn, ok := p.conn.(interface{ StopUnusedTracks() }); ok {
+		conn.StopUnusedTracks()
+	}
+
+	// An active backchannel alone is enough to keep the producer running.
+	if len(p.senders) > 0 {
+		return
+	}
+
+	for _, track := range p.receivers {
+		if len(track.Senders()) > 0 {
+			return
+		}
+	}
 
 	switch p.state {
 	case stateExternal:

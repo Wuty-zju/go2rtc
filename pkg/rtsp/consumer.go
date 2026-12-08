@@ -1,6 +1,10 @@
 package rtsp
 
 import (
+	"errors"
+	"io"
+	"math/rand/v2"
+
 	"github.com/AlexxIT/go2rtc/pkg/aac"
 	"github.com/AlexxIT/go2rtc/pkg/core"
 	"github.com/AlexxIT/go2rtc/pkg/h264"
@@ -23,23 +27,41 @@ func (c *Conn) AddTrack(media *core.Media, codec *core.Codec, track *core.Receiv
 		c.stateMu.Lock()
 		defer c.stateMu.Unlock()
 
-		if c.state.Load() == StatePlay {
-			// try a separate session first, so the running session is not interrupted
-			if err = c.addBackchannel(media, codec, track); err == nil {
+		// A new microphone may arrive before the stream cleans up the old one.
+		c.pruneSenders()
+
+		// A previous fallback may have configured the backchannel in the
+		// main session. Disconnecting the microphone does not undo that SETUP.
+		// Channel zero is valid, so check for the presence of the map entry.
+		var configured bool
+		channel, configured = c.setupChannels[media]
+		if !configured && c.state.Load() == StatePlay {
+			// Try a separate session first to avoid interrupting video.
+			err = c.addBackchannel(media, codec, track)
+			if err == nil {
 				return
 			}
 			c.Fire("RTSP backchannel session failed: " + err.Error())
 
+			// Some cameras require backchannel in the main session.
+			// Reconnect restores previously configured tracks before PLAY.
 			if err = c.Reconnect(); err != nil {
+				return
+			}
+			channel, configured = c.setupChannels[media]
+		}
+
+		if !configured {
+			if channel, err = c.SetupMedia(media); err != nil {
 				return
 			}
 		}
 
-		if channel, err = c.SetupMedia(media); err != nil {
-			return
+		// Reusing a transport in a playing session must not trigger another
+		// PLAY. A new or reconnected session still needs to start playing.
+		if c.state.Load() != StatePlay {
+			c.state.Store(StateSetup)
 		}
-
-		c.state.Store(StateSetup)
 
 	case core.ModePassiveConsumer:
 		channel = byte(len(c.Senders)) * 2
@@ -70,16 +92,19 @@ func (c *Conn) AddTrack(media *core.Media, codec *core.Codec, track *core.Receiv
 }
 
 const (
-	startVideoBuf = 32 * 1024   // 32KB
-	startAudioBuf = 2 * 1024    // 2KB
-	maxBuf        = 1024 * 1024 // 1MB
-	rtpHdr        = 12          // basic RTP header size
-	intHdr        = 4           // interleaved header size
+	startVideoBuf      = 32 * 1024   // 32KB
+	startAudioBuf      = 2 * 1024    // 2KB
+	maxBuf             = 1024 * 1024 // 1MB
+	rtpHdr             = 12          // basic RTP header size
+	intHdr             = 4           // interleaved header size
+	maxInterleavedSize = 0xFFFF
 )
 
 func (c *Conn) packetWriter(codec *core.Codec, channel, payloadType uint8) core.HandlerFunc {
 	var buf []byte
 	var n int
+
+	ssrc := rand.Uint32() | 1
 
 	video := codec.IsVideo()
 	if video {
@@ -113,17 +138,28 @@ func (c *Conn) packetWriter(codec *core.Codec, channel, payloadType uint8) core.
 			Payload: packet.Payload,
 		}
 
+		// Packetizers may leave SSRC unset. Keep a stable SSRC for this track.
+		if clone.SSRC == 0 {
+			clone.SSRC = ssrc
+		}
+
 		if !video {
 			packet.Marker = true // better to have marker on all audio packets
 		}
 
+		if len(packet.Payload) > maxInterleavedSize-rtpHdr {
+			return
+		}
+
 		size := rtpHdr + len(packet.Payload)
 
-		if l := len(buf); n+intHdr+size > l {
-			if l < maxBuf {
-				buf = append(buf, make([]byte, l)...) // double buffer size
-			} else {
+		if need := n + intHdr + size; need > len(buf) {
+			if need > maxBuf {
 				flushBuf()
+				need = intHdr + size
+			}
+			if l := len(buf); need > l {
+				buf = append(buf, make([]byte, max(l*2, need)-l)...)
 			}
 		}
 
@@ -184,16 +220,26 @@ func (c *Conn) writeInterleavedData(data []byte) error {
 		return c.write(data)
 	}
 
-	for len(data) >= 4 && data[0] == '$' {
+	for len(data) > 0 {
+		if len(data) < intHdr {
+			return io.ErrUnexpectedEOF
+		}
+		if data[0] != '$' {
+			return errors.New("invalid RTSP interleaved header")
+		}
+
 		channel := data[1]
-		size := uint16(data[2])<<8 | uint16(data[3])
-		rtpData := data[4 : 4+size]
+		size := int(data[2])<<8 | int(data[3])
+		if intHdr+size > len(data) {
+			return io.ErrUnexpectedEOF
+		}
+		rtpData := data[intHdr : intHdr+size]
 
 		if _, err := c.WriteToUDP(rtpData, channel); err != nil {
 			return err
 		}
 
-		data = data[4+size:]
+		data = data[intHdr+size:]
 	}
 
 	return nil
