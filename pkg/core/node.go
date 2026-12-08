@@ -1,6 +1,7 @@
 package core
 
 import (
+	"slices"
 	"sync"
 
 	"github.com/pion/rtp"
@@ -43,14 +44,10 @@ func (n *Node) WithParent(parent *Node) *Node {
 
 func (n *Node) AppendChild(child *Node) {
 	n.mu.Lock()
-	// Readers keep a snapshot while invoking callbacks without the graph lock.
-	childs := make([]*Node, len(n.childs)+1)
-	copy(childs, n.childs)
-	childs[len(n.childs)] = child
 	child.mu.Lock()
 	child.parent = n
+	n.childs = append(n.childs, child)
 	child.mu.Unlock()
-	n.childs = childs
 	n.mu.Unlock()
 }
 
@@ -58,14 +55,28 @@ func (n *Node) RemoveChild(child *Node) {
 	n.mu.Lock()
 	for i, ch := range n.childs {
 		if ch == child {
-			childs := make([]*Node, len(n.childs)-1)
-			copy(childs, n.childs[:i])
-			copy(childs[i:], n.childs[i+1:])
-			n.childs = childs
+			// Preserve the slice used by concurrent readers.
+			n.childs = slices.Delete(slices.Clone(n.childs), i, i+1)
 			break
 		}
 	}
 	n.mu.Unlock()
+}
+
+// children returns a snapshot. Existing elements must not be modified.
+func (n *Node) children() []*Node {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.childs
+}
+
+// HasParent reports whether this node is still attached to its parent.
+func (n *Node) HasParent() bool {
+	n.mu.Lock()
+	parent := n.parent
+	n.mu.Unlock()
+
+	return parent != nil && slices.Contains(parent.children(), n)
 }
 
 func (n *Node) Close() {
@@ -102,17 +113,14 @@ func MoveNode(dst, src *Node) {
 
 	dst.mu.Lock()
 	// Preserve existing subscribers and skip children closed during the move.
-	merged := make([]*Node, len(dst.childs), len(dst.childs)+len(childs))
-	copy(merged, dst.childs)
 	for _, child := range childs {
 		child.mu.Lock()
 		if child.parent == src {
 			child.parent = dst
-			merged = append(merged, child)
+			dst.childs = append(dst.childs, child)
 		}
 		child.mu.Unlock()
 	}
-	dst.childs = merged
 	dst.mu.Unlock()
 }
 

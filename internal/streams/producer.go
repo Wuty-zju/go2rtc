@@ -1,6 +1,7 @@
 package streams
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -166,7 +167,24 @@ func (p *Producer) addTrack(media *core.Media, codec *core.Codec, track *core.Re
 
 func (p *Producer) MarshalJSON() ([]byte, error) {
 	if conn := p.conn; conn != nil {
-		return json.Marshal(conn)
+		b, err := json.Marshal(conn)
+		if err != nil || b[0] != '{' || bytes.Contains(b, []byte(`"url":`)) {
+			return b, err
+		}
+
+		// go2rtc-client 0.4.0, used by Home Assistant, requires a "url" field
+		// for every producer in the /api/streams response. A missing field
+		// causes deserialization of the entire streams list to fail, preventing
+		// Home Assistant from opening even unrelated camera streams.
+		// https://github.com/home-assistant-libs/python-go2rtc-client/blob/0.4.0/go2rtc_client/models.py
+		b = b[:len(b)-1]
+		if len(b) > 1 {
+			b = append(b, ',')
+		}
+		u, _ := json.Marshal(p.url)
+		b = append(b, `"url":`...)
+		b = append(b, u...)
+		return append(b, '}'), nil
 	}
 	info := map[string]string{"url": p.url}
 	return json.Marshal(info)
@@ -317,6 +335,9 @@ func (p *Producer) reconnect(workerID, retry int) {
 // activeSenders must be called with p.mu held. A source may have subscribers
 // belonging to other destinations, so its global child count is insufficient.
 func (p *Producer) activeSenders() []*backchannel {
+	if len(p.senders) == 0 {
+		return nil
+	}
 	var active []*backchannel
 	if conn, ok := p.conn.(interface{ GetSenderSources() []*core.Node }); ok {
 		sources := conn.GetSenderSources()
@@ -338,20 +359,27 @@ func (p *Producer) activeSenders() []*backchannel {
 	return active
 }
 
-func (p *Producer) hasConsumers() bool {
+// stopUnused checks subscriptions under the same lock as reconnect.
+func (p *Producer) stopUnused() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for _, receiver := range p.receivers {
-		if len(receiver.Senders()) > 0 {
-			return true
+
+	// TODO: Replace this workaround with proper track lifecycle management.
+	// Currently used to release unused RTSP backchannel sessions.
+	if conn, ok := p.conn.(interface{ StopUnusedTracks() }); ok {
+		conn.StopUnusedTracks()
+	}
+
+	for _, track := range p.receivers {
+		if len(track.Senders()) > 0 {
+			return
 		}
 	}
-	return len(p.activeSenders()) > 0
-}
 
-func (p *Producer) stop() {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	// An active backchannel alone is enough to keep the producer running.
+	if len(p.activeSenders()) > 0 {
+		return
+	}
 
 	switch p.state {
 	case stateExternal:

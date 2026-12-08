@@ -21,7 +21,7 @@ func TestReleasedBackchannelOwnership(t *testing.T) {
 	producer := NewProducer("test:owned-speaker")
 	producer.conn, producer.state = conn, stateMedias
 	producer.senders = []*backchannel{{Receiver: stale, producer: producer}, {Receiver: active, producer: producer}}
-	defer producer.stop()
+	defer producer.stopUnused()
 	sources := producer.activeSenders()
 	if len(sources) != 1 || sources[0].Receiver != active {
 		t.Fatal("another destination was counted as this connection's speaker")
@@ -52,7 +52,7 @@ func TestPreviewReleasesDepartedBackchannels(t *testing.T) {
 	camera := &previewEndpoint{newReconnectProducer(video, speaker)}
 	producer := &Producer{conn: camera, state: stateMedias, url: "test:camera"}
 	stream := &Stream{producers: []*Producer{producer}}
-	defer producer.stop()
+	defer producer.stopUnused()
 
 	watch := video.Clone()
 	watch.Direction = core.DirectionSendonly
@@ -130,7 +130,7 @@ func TestDepartedBackchannelWithReusedInput(t *testing.T) {
 	defer delete(handlers, scheme)
 	producer := &Producer{conn: first, state: stateMedias, url: scheme + ":camera"}
 	stream := &Stream{producers: []*Producer{producer}}
-	defer producer.stop()
+	defer producer.stopUnused()
 
 	watch := video.Clone()
 	watch.Direction = core.DirectionSendonly

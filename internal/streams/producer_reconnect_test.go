@@ -115,10 +115,10 @@ func attachReconnect(t *testing.T, previous *reconnectProducer, next ...*reconne
 	producer.start()
 	awaitReconnectStart(t, previous)
 	t.Cleanup(func() {
-		producer.stop()
 		for _, cons := range consumers {
 			cons.close()
 		}
+		producer.stopUnused()
 		delete(handlers, scheme)
 	})
 	return producer, consumers

@@ -29,10 +29,9 @@ type Conn struct {
 	Keepalive   int    // keepalive interval in seconds, 0 - auto, -1 - disabled
 	Keyframe    string // how video tracks request keyframes
 	Media       string
-	OnClose     func() error
 	PacketSize  uint16
 	SessionName string
-	Timeout     int
+	Timeout     time.Duration
 	Transport   string // custom transport support, ex. RTSP over WebSocket
 
 	URL *url.URL
@@ -51,6 +50,8 @@ type Conn struct {
 	sequence    int
 	session     string
 	uri         string
+
+	setupChannels map[*core.Media]byte // RTP channels negotiated by SETUP in this session
 
 	state   atomic.Uint32
 	stateMu sync.Mutex
@@ -146,7 +147,7 @@ func (c *Conn) Handle() (err error) {
 				timeout += keepaliveDT
 			}
 		} else {
-			timeout = time.Second * time.Duration(c.Timeout)
+			timeout = c.Timeout
 		}
 
 	case core.ModePassiveProducer:
@@ -154,7 +155,7 @@ func (c *Conn) Handle() (err error) {
 		if c.Timeout == 0 {
 			timeout = time.Second * 15
 		} else {
-			timeout = time.Second * time.Duration(c.Timeout)
+			timeout = c.Timeout
 		}
 
 	case core.ModePassiveConsumer:
@@ -169,8 +170,15 @@ func (c *Conn) Handle() (err error) {
 		go c.handleUDPData(udpConn, byte(i), receivers)
 	}
 
+	if timeout <= 0 {
+		_ = conn.SetReadDeadline(time.Time{})
+	}
+
 	for c.state.Load() != StateNone {
-		_ = conn.SetReadDeadline(time.Now().Add(timeout))
+		if timeout > 0 {
+			_ = conn.SetReadDeadline(time.Now().Add(timeout))
+		}
+
 		if err = c.handleTCPData(conn, reader, receivers); err != nil {
 			return
 		}
@@ -239,7 +247,7 @@ func (c *Conn) handleTCPData(conn net.Conn, reader *bufio.Reader, receivers []*c
 		switch string(buf4) {
 		case "RTSP":
 			var res *tcp.Response
-			if res, err = readResponse(conn, reader); err != nil {
+			if res, err = tcp.ReadResponse(reader); err != nil {
 				return err
 			}
 			c.Fire(res)
@@ -252,9 +260,6 @@ func (c *Conn) handleTCPData(conn net.Conn, reader *bufio.Reader, receivers []*c
 			return nil
 
 		case "OPTI", "TEAR", "DESC", "SETU", "PLAY", "PAUS", "RECO", "ANNO", "GET_", "SET_":
-			if err = conn.SetReadDeadline(time.Now().Add(core.ConnDeadline)); err != nil {
-				return err
-			}
 			var req *tcp.Request
 			if req, err = tcp.ReadRequest(reader); err != nil {
 				return err

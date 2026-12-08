@@ -7,53 +7,65 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
+	"testing/synctest"
 )
 
 func TestWriteBufferCloseUnblocksWriteTo(t *testing.T) {
-	wb := NewWriteBuffer(nil)
-	returned := make(chan struct{})
-	go func() {
-		_, _ = wb.WriteTo(&OnceBuffer{})
-		close(returned)
-	}()
+	synctest.Test(t, func(t *testing.T) {
+		wb := NewWriteBuffer(nil)
+		returned := make(chan struct{})
+		go func() {
+			_, _ = wb.WriteTo(&OnceBuffer{})
+			close(returned)
+		}()
 
-	select {
-	case <-returned:
-		t.Fatal("WriteTo returned before Close")
-	case <-time.After(50 * time.Millisecond):
-	}
+		synctest.Wait()
+		select {
+		case <-returned:
+			t.Fatal("WriteTo returned before Close")
+		default:
+		}
 
-	if err := wb.Close(); err != nil {
-		t.Fatal(err)
-	}
+		if err := wb.Close(); err != nil {
+			t.Fatal(err)
+		}
 
-	select {
-	case <-returned:
-	case <-time.After(time.Second):
-		t.Fatal("WriteTo did not unblock after Close")
-	}
+		synctest.Wait()
+		select {
+		case <-returned:
+		default:
+			t.Fatal("WriteTo did not unblock after Close")
+		}
+	})
 }
 
 func TestWriteBufferCloseBeforeWriteTo(t *testing.T) {
-	w := NewWriteBuffer(nil)
-	_, _ = w.Write([]byte("init"))
-	_ = w.Close()
-
-	var dst bytes.Buffer
-	done := make(chan error, 1)
-	go func() {
-		_, err := w.WriteTo(&dst)
-		done <- err
-	}()
-	select {
-	case err := <-done:
-		if !errors.Is(err, io.ErrClosedPipe) || dst.Len() != 0 {
-			t.Fatalf("closed stream returned %v and flushed %d bytes", err, dst.Len())
+	synctest.Test(t, func(t *testing.T) {
+		wb := NewWriteBuffer(nil)
+		if _, err := wb.Write([]byte("init")); err != nil {
+			t.Fatal(err)
 		}
-	case <-time.After(time.Second):
-		t.Fatal("closed stream waited for another write")
-	}
+		if err := wb.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		var dst bytes.Buffer
+		returned := make(chan error, 1)
+		go func() {
+			_, err := wb.WriteTo(&dst)
+			returned <- err
+		}()
+
+		synctest.Wait()
+		select {
+		case err := <-returned:
+			if !errors.Is(err, io.ErrClosedPipe) || dst.Len() != 0 {
+				t.Fatalf("closed stream returned %v and flushed %d bytes", err, dst.Len())
+			}
+		default:
+			t.Fatal("WriteTo blocked after Close")
+		}
+	})
 }
 
 // recyclableWriter emulates a net/http response writer: after the handler
