@@ -135,14 +135,14 @@ func (d *Cameras) Dial(u *url.URL) (core.Producer, error) {
 			c.mu.Lock()
 			c.retire(err, false)
 			c.mu.Unlock()
-		} else if first {
-			go c.read()
-		}
-		c.open.Unlock()
-		if err != nil {
+			c.open.Unlock()
 			<-c.done
 			return nil, err
 		}
+		if first {
+			go c.read()
+		}
+		c.open.Unlock()
 		return v.probe(ready)
 	}
 }
@@ -179,9 +179,7 @@ func (c *camera) read() {
 		c.mu.Lock()
 		if err != nil {
 			c.retire(err, false)
-			return
-		}
-		if c.err == nil {
+		} else if c.err == nil {
 			c.receive(pkt, &audioTS)
 		}
 	}
@@ -238,7 +236,7 @@ func (c *camera) receive(p *Packet, audioTS *uint32) {
 		}
 		delivered := false
 		for v := range l.views {
-			if v.deliver(name, &rt, video, key) {
+			if v.deliver(name, &rt, key) {
 				delivered = true
 			}
 		}

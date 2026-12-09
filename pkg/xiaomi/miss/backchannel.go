@@ -1,6 +1,8 @@
 package miss
 
 import (
+	"slices"
+	"sync"
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
@@ -72,4 +74,76 @@ func (c *Client) speakerSender(media *core.Media, track *core.Receiver, write fu
 	}
 
 	return sender
+}
+
+type speaker struct {
+	sync.Mutex // a blocked audio write must never hold the media lock
+	owner      *view
+	timer      *time.Timer
+	last       time.Time
+}
+
+func (v *view) write(s *core.Sender, codec uint32, b []byte) {
+	if len(b) == 0 {
+		return
+	}
+	c := v.camera
+	sp := &c.speaker
+	sp.Lock()
+	defer sp.Unlock()
+	c.mu.Lock()
+	owner := sp.owner
+	live := c.err == nil && v.err == nil && slices.Contains(v.Senders, s)
+	available := owner == nil || owner == v || owner.err != nil
+	c.mu.Unlock()
+	if !live || !available {
+		return
+	}
+	if owner != v {
+		if owner != nil {
+			c.releaseSpeaker()
+		}
+		if c.client.StartSpeaker() != nil {
+			return
+		}
+		sp.owner = v
+	}
+	err := c.client.WriteAudio(codec, b)
+	c.mu.Lock()
+	dead, departed := c.err != nil, v.err != nil
+	if err == nil {
+		v.Send += len(b)
+	}
+	c.mu.Unlock()
+	if dead {
+		return
+	}
+	if err != nil || departed {
+		c.releaseSpeaker()
+		return
+	}
+	sp.last = time.Now()
+	if sp.timer == nil {
+		sp.timer = time.AfterFunc(time.Second, func() {
+			sp.Lock()
+			defer sp.Unlock()
+			c.mu.Lock()
+			dead := c.err != nil
+			c.mu.Unlock()
+			if !dead && sp.owner != nil && time.Since(sp.last) >= time.Second {
+				c.releaseSpeaker()
+			}
+		})
+	} else {
+		sp.timer.Reset(time.Second)
+	}
+}
+
+func (c *camera) releaseSpeaker() {
+	sp := &c.speaker
+	if sp.timer != nil {
+		sp.timer.Stop()
+	}
+	sp.owner = nil
+	_ = c.client.StopSpeaker()
 }

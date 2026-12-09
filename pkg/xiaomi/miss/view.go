@@ -1,12 +1,10 @@
 package miss
 
 import (
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
 	"slices"
-	"sync"
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
@@ -147,13 +145,6 @@ func (v *view) stop(reason error) {
 	}
 }
 
-type speaker struct {
-	sync.Mutex // a blocked audio write must never hold the media lock
-	owner      *view
-	timer      *time.Timer
-	last       time.Time
-}
-
 func (v *view) AddTrack(m *core.Media, _ *core.Codec, track *core.Receiver) error {
 	c := v.camera
 	c.mu.Lock()
@@ -179,74 +170,7 @@ func (v *view) AddTrack(m *core.Media, _ *core.Codec, track *core.Receiver) erro
 	return nil
 }
 
-func (v *view) write(s *core.Sender, codec uint32, b []byte) {
-	if len(b) == 0 {
-		return
-	}
-	c := v.camera
-	sp := &c.speaker
-	sp.Lock()
-	defer sp.Unlock()
-	c.mu.Lock()
-	live := c.err == nil && v.err == nil && slices.Contains(v.Senders, s)
-	abandoned := sp.owner != nil && sp.owner.err != nil
-	c.mu.Unlock()
-	if !live {
-		return
-	}
-	if abandoned {
-		c.releaseSpeaker()
-	}
-	if sp.owner != nil && sp.owner != v {
-		return
-	}
-	if sp.owner == nil {
-		if c.client.StartSpeaker() != nil {
-			return
-		}
-		sp.owner = v
-	}
-	err := c.client.WriteAudio(codec, b)
-	c.mu.Lock()
-	dead := c.err != nil
-	if err == nil {
-		v.Send += len(b)
-	}
-	c.mu.Unlock()
-	if dead {
-		return
-	}
-	if err != nil {
-		c.releaseSpeaker()
-		return
-	}
-	sp.last = time.Now()
-	if sp.timer == nil {
-		sp.timer = time.AfterFunc(time.Second, func() {
-			sp.Lock()
-			defer sp.Unlock()
-			c.mu.Lock()
-			dead := c.err != nil
-			c.mu.Unlock()
-			if !dead && sp.owner != nil && time.Since(sp.last) >= time.Second {
-				c.releaseSpeaker()
-			}
-		})
-	} else {
-		sp.timer.Reset(time.Second)
-	}
-}
-
-func (c *camera) releaseSpeaker() {
-	sp := &c.speaker
-	if sp.timer != nil {
-		sp.timer.Stop()
-	}
-	sp.owner = nil
-	_ = c.client.WriteCommand(binary.BigEndian.AppendUint32(nil, cmdSpeakerStop))
-}
-
-func (v *view) deliver(name string, p *core.Packet, video, key bool) bool {
+func (v *view) deliver(name string, p *core.Packet, key bool) bool {
 	if !v.running {
 		return false
 	}
@@ -254,7 +178,7 @@ func (v *view) deliver(name string, p *core.Packet, video, key bool) bool {
 		if r.Codec.Name != name {
 			continue
 		}
-		if video && v.pictureTimer != nil {
+		if v.pictureTimer != nil && r.Codec.IsVideo() {
 			if !key {
 				return false
 			}
