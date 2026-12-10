@@ -105,10 +105,18 @@ func (v *view) write(s *core.Sender, codec uint32, b []byte) {
 		if owner != nil {
 			_ = c.client.StopSpeaker()
 		}
-		if c.client.StartSpeaker() != nil {
-			c.mu.Lock()
+		err := c.client.StartSpeaker()
+		c.mu.Lock()
+		if err != nil || c.err != nil {
 			sp.owner = nil
 			c.mu.Unlock()
+			return
+		}
+		// The view can leave while the speaker is starting.
+		departed := v.err != nil
+		c.mu.Unlock()
+		if departed {
+			c.releaseSpeaker()
 			return
 		}
 	}
