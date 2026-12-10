@@ -77,8 +77,8 @@ func (c *Client) speakerSender(media *core.Media, track *core.Receiver, write fu
 }
 
 type speaker struct {
-	sync.Mutex // a blocked audio write must never hold the media lock
-	owner      *view
+	sync.Mutex       // a blocked audio write must never hold the media lock
+	owner      *view // read under the speaker mutex or camera.mu, updated under both
 	timer      *time.Timer
 	last       time.Time
 }
@@ -95,18 +95,22 @@ func (v *view) write(s *core.Sender, codec uint32, b []byte) {
 	owner := sp.owner
 	live := c.err == nil && v.err == nil && slices.Contains(v.Senders, s)
 	available := owner == nil || owner == v || owner.err != nil
-	c.mu.Unlock()
 	if !live || !available {
+		c.mu.Unlock()
 		return
 	}
+	sp.owner = v
+	c.mu.Unlock()
 	if owner != v {
 		if owner != nil {
-			c.releaseSpeaker()
+			_ = c.client.StopSpeaker()
 		}
 		if c.client.StartSpeaker() != nil {
+			c.mu.Lock()
+			sp.owner = nil
+			c.mu.Unlock()
 			return
 		}
-		sp.owner = v
 	}
 	err := c.client.WriteAudio(codec, b)
 	c.mu.Lock()
@@ -144,6 +148,8 @@ func (c *camera) releaseSpeaker() {
 	if sp.timer != nil {
 		sp.timer.Stop()
 	}
+	c.mu.Lock()
 	sp.owner = nil
+	c.mu.Unlock()
 	_ = c.client.StopSpeaker()
 }

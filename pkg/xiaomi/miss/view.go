@@ -153,12 +153,7 @@ func (v *view) AddTrack(m *core.Media, _ *core.Codec, track *core.Receiver) erro
 		return v.err
 	}
 	if len(v.Senders) != 0 {
-		if !c.speaker.TryLock() {
-			return errors.New("xiaomi: speaker busy")
-		}
-		active := c.speaker.owner == v
-		c.speaker.Unlock()
-		if active {
+		if c.speaker.owner == v {
 			return errors.New("xiaomi: speaker busy")
 		}
 		v.Senders[0].Close()
