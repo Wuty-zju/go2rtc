@@ -86,19 +86,15 @@ func (v *view) Start() error {
 // the last sender removes the track from its feed, even if a new sender
 // attaches before StopUnusedTracks runs.
 func (v *view) syncVideo() {
-	if !v.running || v.video == nil {
-		return
-	}
-	// A Producer can be read directly. On reconnect, streams moves the
-	// existing senders before Start without calling StopUnusedTracks.
+	// A stream may start with just an audio receiver and no cleanup call.
 	if !v.managed {
 		v.managed = slices.ContainsFunc(v.Receivers, func(r *core.Receiver) bool { return len(r.Senders()) != 0 })
 	}
-	if v.feed != nil {
-		if !v.managed || v.video.HasParent() {
-			return
-		}
+	if v.feed != nil && v.managed && !v.video.HasParent() {
 		v.leaveVideo()
+	}
+	if !v.running || v.video == nil || v.feed != nil {
+		return
 	}
 
 	feed := v.video
