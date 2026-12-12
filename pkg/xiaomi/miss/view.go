@@ -133,9 +133,7 @@ func (v *view) stop(reason error) {
 	c.mu.Lock()
 	v.detach(reason)
 	_ = v.Connection.Stop()
-	if c.err == nil && c.speaker.owner == v && !c.speaker.busy {
-		c.releaseSpeaker()
-	}
+	v.stopSpeaker()
 	retiring := c.err != nil
 	c.mu.Unlock()
 	if retiring {
@@ -151,7 +149,7 @@ func (v *view) AddTrack(m *core.Media, _ *core.Codec, track *core.Receiver) erro
 		return v.err
 	}
 	if len(v.Senders) != 0 {
-		if c.speaker.owner == v {
+		if c.speaker.owner == v && v.Senders[0].HasParent() {
 			return errors.New("xiaomi: speaker busy")
 		}
 		v.Senders[0].Close()
@@ -161,6 +159,17 @@ func (v *view) AddTrack(m *core.Media, _ *core.Codec, track *core.Receiver) erro
 	v.Senders = []*core.Sender{s}
 	s.WithParent(track).Start()
 	return nil
+}
+
+// StopUnusedTracks releases a disconnected microphone while video is still in use.
+func (v *view) StopUnusedTracks() {
+	v.camera.mu.Lock()
+	defer v.camera.mu.Unlock()
+	if len(v.Senders) != 0 && !v.Senders[0].HasParent() {
+		v.Senders[0].Close()
+		v.Senders = nil
+		v.stopSpeaker()
+	}
 }
 
 func (v *view) deliver(name string, p *core.Packet, key bool) bool {

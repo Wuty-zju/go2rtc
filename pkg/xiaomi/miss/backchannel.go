@@ -1,7 +1,6 @@
 package miss
 
 import (
-	"slices"
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
@@ -92,7 +91,8 @@ func (v *view) write(s *core.Sender, codec uint32, b []byte) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	sp := &c.speaker
-	if len(b) == 0 || c.err != nil || v.err != nil || !slices.Contains(v.Senders, s) {
+	live := func() bool { return c.err == nil && v.err == nil && s.HasParent() }
+	if len(b) == 0 || !live() {
 		return
 	}
 	// Never queue another microphone behind a slow command or audio write.
@@ -109,24 +109,23 @@ func (v *view) write(s *core.Sender, codec uint32, b []byte) {
 			sp.owner, sp.busy = nil, false
 			return
 		}
-	}
-
-	// The view can leave while the speaker is starting.
-	var err error
-	if c.err == nil && v.err == nil {
-		c.mu.Unlock()
-		err = c.client.WriteAudio(codec, b)
-		c.mu.Lock()
-		if err == nil {
-			v.Send += len(b)
+		// Either the microphone or the view can leave during startup.
+		if !live() {
+			sp.busy = false
+			v.stopSpeaker()
+			return
 		}
 	}
+
+	c.mu.Unlock()
+	err := c.client.WriteAudio(codec, b)
+	c.mu.Lock()
 	sp.busy = false
-	if c.err != nil {
-		return
+	if err == nil {
+		v.Send += len(b)
 	}
-	if err != nil || v.err != nil {
-		c.releaseSpeaker()
+	if err != nil || !live() {
+		v.stopSpeaker()
 		return
 	}
 	sp.last = time.Now()
@@ -134,8 +133,8 @@ func (v *view) write(s *core.Sender, codec uint32, b []byte) {
 		sp.timer = time.AfterFunc(time.Second, func() {
 			c.mu.Lock()
 			defer c.mu.Unlock()
-			if c.err == nil && !sp.busy && sp.owner != nil && time.Since(sp.last) >= time.Second {
-				c.releaseSpeaker()
+			if sp.owner != nil && time.Since(sp.last) >= time.Second {
+				sp.owner.stopSpeaker()
 			}
 		})
 	} else {
@@ -144,8 +143,12 @@ func (v *view) write(s *core.Sender, codec uint32, b []byte) {
 }
 
 // Called under mu. A pending write releases the speaker itself on return.
-func (c *camera) releaseSpeaker() {
+func (v *view) stopSpeaker() {
+	c := v.camera
 	sp := &c.speaker
+	if c.err != nil || sp.owner != v || sp.busy {
+		return
+	}
 	if sp.timer != nil {
 		sp.timer.Stop()
 	}
