@@ -13,7 +13,7 @@ import (
 	"github.com/AlexxIT/go2rtc/pkg/h265"
 )
 
-// Cameras shares active TCP sessions for the two lenses of a cloud-authorized 082ac1.
+// Cameras shares active CS2 sessions for the two lenses of a cloud-authorized 082ac1.
 type Cameras struct{ active sync.Map }
 
 type cameraID struct{ account, host, did, key, audio string }
@@ -49,7 +49,7 @@ func (d *Cameras) Dial(u *url.URL) (core.Producer, error) {
 	q := u.Query()
 	ch, tr := q.Get("channel"), q.Get("transport")
 	if q.Get("model") != "xiaomi.camera.082ac1" || q.Get("subdid") != "" || q.Get("did") == "" ||
-		(tr != "" && tr != "tcp") || (ch != "" && ch != "0" && ch != "2") {
+		(tr != "" && tr != "tcp" && tr != "udp") || (ch != "" && ch != "0" && ch != "2") {
 		return Dial(u.String())
 	}
 	audio := q.Get("audio")
@@ -79,7 +79,7 @@ func (d *Cameras) Dial(u *url.URL) (core.Producer, error) {
 	first := c.client == nil
 	if first {
 		client, err := NewClient(u.String())
-		if err != nil || client.Protocol() != "cs2+tcp" {
+		if err != nil || (client.Protocol() != "cs2+tcp" && client.Protocol() != "cs2+udp") {
 			d.active.CompareAndDelete(id, c)
 			c.err = io.EOF
 			close(c.done)
@@ -94,7 +94,9 @@ func (d *Cameras) Dial(u *url.URL) (core.Producer, error) {
 	}
 	l := &c.lenses[i]
 	quality := c.client.quality(q.Get("subtype"))
-	if l.quality != "" && l.quality != quality {
+	// Match the negotiated transport, even if the first URL didn't specify one.
+	if (!first && tr != "" && c.client.Protocol() != "cs2+"+tr) ||
+		(l.quality != "" && l.quality != quality) {
 		c.mu.Unlock()
 		c.open.Unlock()
 		return Dial(u.String())
