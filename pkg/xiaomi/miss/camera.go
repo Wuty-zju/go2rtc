@@ -264,9 +264,20 @@ func (c *camera) deliver(l *lens, name string, pkt *core.Packet, key bool) bool 
 	}
 	delivered := false
 	for _, v := range l.views {
-		if v.deliver(name, pkt, key) {
-			delivered = true
+		if !v.running {
+			continue
 		}
+		if v.video != nil && v.video.Codec.Name == name {
+			if v.feed == nil || v.pictureTimer != nil && !key {
+				continue
+			}
+			v.stopWaiting()
+			v.feed.Input(new(*pkt))
+		} else if !writeRTP(v.Receivers, name, pkt) {
+			continue
+		}
+		v.Recv += len(pkt.Payload)
+		delivered = true
 	}
 	return delivered
 }

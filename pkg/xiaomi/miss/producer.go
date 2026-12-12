@@ -137,17 +137,20 @@ func (p *Producer) Start() error {
 		p.Recv += len(pkt.Payload)
 
 		name, pkt2 := pkt.rtp(&audioTS)
-		if name == "" {
-			continue
-		}
-
-		for _, recv := range p.Receivers {
-			if recv.Codec.Name == name {
-				recv.WriteRTP(new(pkt2))
-				break
-			}
+		if name != "" {
+			writeRTP(p.Receivers, name, &pkt2)
 		}
 	}
+}
+
+func writeRTP(tracks []*core.Receiver, name string, pkt *core.Packet) bool {
+	for _, r := range tracks {
+		if r.Codec.Name == name {
+			r.Input(new(*pkt)) // consumers may rewrite their RTP header
+			return true
+		}
+	}
+	return false
 }
 
 func (p *Packet) videoCodec(avcc []byte) *core.Codec {

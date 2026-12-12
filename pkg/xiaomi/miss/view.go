@@ -183,25 +183,3 @@ func (v *view) stop(reason error) {
 		<-c.done
 	}
 }
-
-func (v *view) deliver(name string, p *core.Packet, key bool) bool {
-	if !v.running {
-		return false
-	}
-	for _, r := range v.Receivers {
-		if r.Codec.Name != name {
-			continue
-		}
-		if r == v.video {
-			r = v.feed
-			if r == nil || v.pictureTimer != nil && !key {
-				return false
-			}
-			v.stopWaiting()
-		}
-		r.Input(new(*p)) // consumers may rewrite their RTP header
-		v.Recv += len(p.Payload)
-		return true
-	}
-	return false
-}
