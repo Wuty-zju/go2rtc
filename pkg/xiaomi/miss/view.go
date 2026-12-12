@@ -103,6 +103,7 @@ func (v *view) detach(err error) {
 	}
 	c := v.camera
 	v.err = err
+	defer v.stopSpeaker()
 	l := &c.lenses[v.index]
 	l.views = slices.DeleteFunc(l.views, func(other *view) bool { return other == v })
 	c.finishRecovery(1 - v.index)
@@ -133,7 +134,6 @@ func (v *view) stop(reason error) {
 	c.mu.Lock()
 	v.detach(reason)
 	_ = v.Connection.Stop()
-	v.stopSpeaker()
 	retiring := c.err != nil
 	c.mu.Unlock()
 	if retiring {
