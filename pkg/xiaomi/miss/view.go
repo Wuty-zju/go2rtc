@@ -72,7 +72,7 @@ func (v *view) Start() error {
 	v.running = v.err == nil
 	v.managed = v.managed || len(v.Senders) != 0
 	v.syncVideo()
-	c.finishRecovery(1 - v.index)
+	c.updateRecovery(1 - v.index)
 	c.mu.Unlock()
 	select {
 	case <-v.done:
@@ -133,11 +133,11 @@ func (v *view) detach(err error) {
 	l := &c.lenses[v.index]
 	l.views = slices.DeleteFunc(l.views, func(other *view) bool { return other == v })
 	v.leaveVideo()
-	c.finishRecovery(1 - v.index)
+	c.updateRecovery(1 - v.index)
 	close(v.done)
 	if len(l.views) == 0 && len(c.lenses[1-v.index].views) == 0 {
 		c.retire(err, true)
-	} else if err != io.EOF && !l.hasPlayingVideo() && !l.waitingForVideo() {
+	} else if err != io.EOF && !l.hasPlayingVideo() && !l.waitingForVideo(false) {
 		l.retry = true
 	}
 }

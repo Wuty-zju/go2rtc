@@ -194,18 +194,12 @@ func (c *camera) receive(p *Packet, audioTS *uint32) {
 	// A new viewer can join before the next packet. Check both lenses'
 	// subscriptions before routing, even if this packet will be dropped.
 	for i := range c.lenses {
-		running := false
 		for _, v := range c.lenses[i].views {
 			v.syncVideo()
-			running = running || v.running
-		}
-		if running {
-			c.finishRecovery(1 - i)
 		}
 	}
 	for i := range c.lenses {
-		l := &c.lenses[i]
-		if !l.recovery.IsZero() && time.Now().After(l.recovery) && !c.finishRecovery(i) {
+		if c.updateRecovery(i) {
 			c.retire(errors.New("xiaomi: original lens stalled on expansion"), false)
 			return
 		}
@@ -252,8 +246,8 @@ func (c *camera) receive(p *Packet, audioTS *uint32) {
 	}
 	l.last = p.Timestamp
 	if key {
-		c.finishRecovery(index)
-		c.finishRecovery(1 - index)
+		c.updateRecovery(index)
+		c.updateRecovery(1 - index)
 	}
 }
 
@@ -308,21 +302,26 @@ func (l *lens) hasPlayingVideo() bool {
 	})
 }
 
-// A pending probe still needs the video description before it can select tracks.
-func (l *lens) waitingForVideo() bool {
+// Each view selects its own tracks between probe and Start. A DESCRIBE
+// alone must not keep the camera stalled once the recovery deadline expires.
+func (l *lens) waitingForVideo(selecting bool) bool {
 	return slices.ContainsFunc(l.views, func(v *view) bool {
-		return v.Medias == nil || v.pictureTimer != nil
+		return v.Medias == nil || v.pictureTimer != nil || selecting && !v.running
 	})
 }
 
-func (c *camera) finishRecovery(i int) bool {
+func (c *camera) updateRecovery(i int) (stalled bool) {
 	l := &c.lenses[i]
-	if !l.recovered || c.lenses[1-i].waitingForVideo() {
+	if l.recovery.IsZero() {
 		return false
+	}
+	expired := time.Now().After(l.recovery)
+	if !l.recovered || c.lenses[1-i].waitingForVideo(!expired) {
+		return expired
 	}
 	l.recovered = false
 	l.recovery = time.Time{}
-	return true
+	return false
 }
 
 // The other lens' keyframe cannot mark the end of an older queued GOP on this lens.
