@@ -178,15 +178,10 @@ func (c *Client) StartMedia(channel, quality, audio string) error {
 	}
 
 	quality = c.quality(quality)
-
-	data := binary.BigEndian.AppendUint32(nil, cmdVideoStart)
-	switch channel {
-	case "", "0":
-		data = fmt.Appendf(data, `{"videoquality":%s,"enableaudio":%s}`, quality, audio)
-	default:
-		data = fmt.Appendf(data, `{"videoquality":-1,"videoquality2":%s,"enableaudio":%s}`, quality, audio)
+	if channel == "" || channel == "0" {
+		return c.startVideo(quality, "", audio)
 	}
-	return c.WriteCommand(data)
+	return c.startVideo("", quality, audio)
 }
 
 func (c *Client) quality(quality string) string {
@@ -211,9 +206,17 @@ func (c *Client) quality(quality string) string {
 	return quality
 }
 
-func (c *Client) startBoth(primary, secondary, audio string) error {
+func (c *Client) startVideo(primary, secondary, audio string) error {
 	data := binary.BigEndian.AppendUint32(nil, cmdVideoStart)
-	return c.WriteCommand(fmt.Appendf(data, `{"videoquality":%s,"videoquality2":%s,"enableaudio":%s}`, primary, secondary, audio))
+	if secondary == "" {
+		data = fmt.Appendf(data, `{"videoquality":%s,"enableaudio":%s}`, primary, audio)
+	} else {
+		if primary == "" {
+			primary = "-1"
+		}
+		data = fmt.Appendf(data, `{"videoquality":%s,"videoquality2":%s,"enableaudio":%s}`, primary, secondary, audio)
+	}
+	return c.WriteCommand(data)
 }
 
 func (c *Client) StopMedia() error {
@@ -231,6 +234,11 @@ func (c *Client) StartAudio() error {
 
 func (c *Client) StartSpeaker() error {
 	data := binary.BigEndian.AppendUint32(nil, cmdSpeakerStartReq)
+	return c.WriteCommand(data)
+}
+
+func (c *Client) StopSpeaker() error {
+	data := binary.BigEndian.AppendUint32(nil, cmdSpeakerStop)
 	return c.WriteCommand(data)
 }
 

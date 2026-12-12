@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"net/url"
+	"slices"
 	"sync"
 	"time"
 
@@ -12,7 +13,7 @@ import (
 	"github.com/AlexxIT/go2rtc/pkg/h265"
 )
 
-// Cameras shares active TCP sessions for the two lenses of a cloud-authorized 082ac1.
+// Cameras shares active CS2 sessions for the two lenses of a cloud-authorized 082ac1.
 type Cameras struct{ active sync.Map }
 
 type cameraID struct{ account, host, did, key, audio string }
@@ -21,7 +22,7 @@ type camera struct {
 	pool    *Cameras
 	id      cameraID
 	open    sync.Mutex // one dial or change of video mode at a time
-	mu      sync.Mutex // media and membership; never held over a device write
+	mu      sync.Mutex // media and membership after login
 	client  *Client
 	lenses  [2]lens
 	audio   *core.Codec
@@ -31,7 +32,7 @@ type camera struct {
 }
 
 type lens struct {
-	views   map[*view]struct{}
+	views   []*view
 	quality string
 	codec   *core.Codec
 	ready   chan struct{} // open until both descriptors are available
@@ -48,7 +49,7 @@ func (d *Cameras) Dial(u *url.URL) (core.Producer, error) {
 	q := u.Query()
 	ch, tr := q.Get("channel"), q.Get("transport")
 	if q.Get("model") != "xiaomi.camera.082ac1" || q.Get("subdid") != "" || q.Get("did") == "" ||
-		(tr != "" && tr != "tcp") || (ch != "" && ch != "0" && ch != "2") {
+		(tr != "" && tr != "tcp" && tr != "udp") || (ch != "" && ch != "0" && ch != "2") {
 		return Dial(u.String())
 	}
 	audio := q.Get("audio")
@@ -60,91 +61,97 @@ func (d *Cameras) Dial(u *url.URL) (core.Producer, error) {
 	if ch == "2" {
 		i = 1
 	}
+
+	var c *camera
 	for {
 		entry, _ := d.active.LoadOrStore(id, &camera{pool: d, id: id, done: make(chan struct{})})
-		c := entry.(*camera)
+		c = entry.(*camera)
 		c.open.Lock()
 		c.mu.Lock()
-		if c.err != nil {
-			c.mu.Unlock()
-			c.open.Unlock()
-			<-c.done
-			continue
-		}
-		first := c.client == nil
-		if first {
-			client, err := NewClient(u.String())
-			if err != nil || client.Protocol() != "cs2+tcp" {
-				d.active.CompareAndDelete(id, c)
-				c.err = io.EOF
-				close(c.done)
-				c.mu.Unlock()
-				c.open.Unlock()
-				if err != nil {
-					return nil, err
-				}
-				return dial(client, q)
-			}
-			c.client = client
-		}
-		l := &c.lenses[i]
-		quality := c.client.quality(q.Get("subtype"))
-		if l.quality != "" && l.quality != quality {
-			c.mu.Unlock()
-			c.open.Unlock()
-			return Dial(u.String())
-		}
-		request := l.quality == "" || l.retry
-		l.retry = false
-		if l.quality == "" {
-			l.quality = quality
-			l.ready = make(chan struct{})
-			l.views = make(map[*view]struct{})
-		}
-		v := &view{Connection: c.client.connection(nil), camera: c, index: i, done: make(chan struct{})}
-		v.Transport = nil // only the last view closes the device.
-		l.views[v] = struct{}{}
-		ready := l.ready
-		other := &c.lenses[1-i]
-		if request && other.hasPlayingVideo() {
-			other.guarded = true
-			other.recovered = false
-			other.recovery = time.Now().Add(10 * time.Second)
+		if c.err == nil {
+			break
 		}
 		c.mu.Unlock()
-
-		var err error
-		if request {
-			// Incoming video refreshes the transport deadline even when a control write is stuck.
-			deadline := time.AfterFunc(15*time.Second, func() {
-				c.mu.Lock()
-				defer c.mu.Unlock()
-				c.retire(errors.New("xiaomi: video start timed out"), false)
-			})
-			if other.quality == "" {
-				err = c.client.StartMedia(ch, quality, audio)
-			} else {
-				err = c.client.startBoth(c.lenses[0].quality, c.lenses[1].quality, audio)
-			}
-			if !deadline.Stop() {
-				<-c.done
-				err = c.err
-			}
-		}
-		if err != nil {
-			c.mu.Lock()
-			c.retire(err, false)
-			c.mu.Unlock()
-		} else if first {
-			go c.read()
-		}
 		c.open.Unlock()
-		if err != nil {
-			<-c.done
-			return nil, err
-		}
-		return v.probe(ready)
+		<-c.done
 	}
+
+	first := c.client == nil
+	if first {
+		client, err := NewClient(u.String())
+		if err != nil || (client.Protocol() != "cs2+tcp" && client.Protocol() != "cs2+udp") {
+			d.active.CompareAndDelete(id, c)
+			c.err = io.EOF
+			close(c.done)
+			c.mu.Unlock()
+			c.open.Unlock()
+			if err != nil {
+				return nil, err
+			}
+			return dial(client, q)
+		}
+		c.client = client
+	}
+	l := &c.lenses[i]
+	quality := c.client.quality(q.Get("subtype"))
+	// Match the negotiated transport, even if the first URL didn't specify one.
+	if (!first && tr != "" && c.client.Protocol() != "cs2+"+tr) ||
+		(l.quality != "" && l.quality != quality) {
+		c.mu.Unlock()
+		c.open.Unlock()
+		return Dial(u.String())
+	}
+	request := l.quality == "" || l.retry
+	l.retry = false
+	if l.quality == "" {
+		l.quality = quality
+		l.ready = make(chan struct{})
+	}
+	v := &view{Connection: c.client.connection(), camera: c, index: i, done: make(chan struct{})}
+	l.views = append(l.views, v)
+	ready := l.ready
+	other := &c.lenses[1-i]
+	if request && other.hasPlayingVideo() {
+		other.guarded = true
+		other.recovered = false
+		other.recovery = time.Now().Add(10 * time.Second)
+	}
+	c.mu.Unlock()
+
+	var err error
+	if request {
+		err = c.start()
+	}
+	c.open.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if first {
+		go c.read()
+	}
+	return v.probe(ready)
+}
+
+// The open lock serializes VideoStart commands, not media reads or probes.
+func (c *camera) start() error {
+	fail := func(err error) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.retire(err, false)
+	}
+	// Incoming video refreshes the transport deadline even when a control write is stuck.
+	deadline := time.AfterFunc(15*time.Second, func() {
+		fail(errors.New("xiaomi: video start timed out"))
+	})
+	err := c.client.startVideo(c.lenses[0].quality, c.lenses[1].quality, c.id.audio)
+	if err != nil {
+		fail(err)
+	}
+	if !deadline.Stop() || err != nil {
+		<-c.done
+		return c.err
+	}
+	return nil
 }
 
 // Called under mu. Keep the retired slot occupied until Close has interrupted any pending write.
@@ -153,14 +160,14 @@ func (c *camera) retire(err error, graceful bool) {
 		return
 	}
 	c.err = err
+	stop := graceful && !c.speaker.busy
 	go func() {
-		if graceful && c.speaker.TryLock() {
+		if stop {
 			_ = c.client.SetDeadline(time.Now().Add(time.Second))
 			if c.speaker.owner != nil {
-				c.releaseSpeaker()
+				_ = c.client.StopSpeaker()
 			}
 			_ = c.client.StopMedia()
-			c.speaker.Unlock()
 		}
 		_ = c.client.Close()
 		c.pool.active.CompareAndDelete(c.id, c)
@@ -179,82 +186,100 @@ func (c *camera) read() {
 		c.mu.Lock()
 		if err != nil {
 			c.retire(err, false)
-			return
-		}
-		if c.err == nil {
+		} else if c.err == nil {
 			c.receive(pkt, &audioTS)
 		}
 	}
 }
 
 func (c *camera) receive(p *Packet, audioTS *uint32) {
-	now := time.Now()
+	// A new viewer can join before the next packet. Check both lenses'
+	// subscriptions before routing, even if this packet will be dropped.
 	for i := range c.lenses {
-		l := &c.lenses[i]
-		if !l.recovery.IsZero() && now.After(l.recovery) {
-			if c.finishRecovery(i) { // a completed probe may not have selected video
-				continue
-			}
+		for _, v := range c.lenses[i].views {
+			v.syncVideo()
+		}
+	}
+	for i := range c.lenses {
+		if c.updateRecovery(i) {
 			c.retire(errors.New("xiaomi: original lens stalled on expansion"), false)
 			return
 		}
 	}
-	video := p.CodecID == codecH264 || p.CodecID == codecH265
+	if p.CodecID != codecH264 && p.CodecID != codecH265 {
+		name, rt := p.rtp(audioTS)
+		if name == "" {
+			return
+		}
+		if c.audio == nil {
+			c.audio = p.audioCodec()
+		}
+		for i := range c.lenses {
+			c.deliver(&c.lenses[i], name, &rt, false)
+		}
+		return
+	}
+
+	// On 082ac1 only video packets carry the lens in bit 24.
 	index := int(p.Flags >> 24 & 1)
 	l := &c.lenses[index]
-	// A late keyframe on an idle lens can still cancel a pending retry.
-	if video && len(l.views) == 0 && !l.retry {
+	// Only probing and late keyframes after a timeout need video without a track.
+	if l.ready == nil && !l.retry && !slices.ContainsFunc(l.views, func(v *view) bool { return v.feed != nil }) {
 		return
 	}
 	name, rt := p.rtp(audioTS)
-	if name == "" {
+	if l.codec == nil {
+		l.codec = p.lensCodec(rt.Payload)
+	}
+	if l.codec == nil || l.codec.Name != name {
 		return
 	}
-	key := false
-	if video {
-		if l.codec == nil {
-			l.codec = p.lensCodec(rt.Payload)
-		}
-		if p.CodecID == codecH265 {
-			key = h265.IsKeyframe(rt.Payload)
-		} else {
-			key = h264.IsKeyframe(rt.Payload)
-		}
-		key = key && l.codec != nil && name == l.codec.Name
-		if key {
-			l.retry = false
-		}
-	} else if c.audio == nil {
-		c.audio = p.audioCodec()
+	key := p.CodecID == codecH265 && h265.IsKeyframe(rt.Payload) ||
+		p.CodecID == codecH264 && h264.IsKeyframe(rt.Payload)
+	if key {
+		l.retry = false
 	}
-	for i := range c.lenses {
-		l := &c.lenses[i]
-		if l.ready != nil && l.codec != nil && (c.audio != nil || c.id.audio == "0") {
-			close(l.ready)
-			l.ready = nil
-		}
+	if !l.accept(p.Timestamp, key) || !c.deliver(l, name, &rt, key) {
+		return
+	}
+	if !l.recovery.IsZero() && p.Timestamp > l.last {
+		l.recovery = time.Now().Add(10 * time.Second)
+		l.recovered = l.recovered || key
+	}
+	l.last = p.Timestamp
+	if key {
+		c.updateRecovery(index)
+		c.updateRecovery(1 - index)
+	}
+}
 
-		if video && (i != index || !l.accept(p.Timestamp, key, now)) {
+func (c *camera) deliver(l *lens, name string, pkt *core.Packet, key bool) bool {
+	if l.ready != nil && l.codec != nil && (c.audio != nil || c.id.audio == "0") {
+		close(l.ready)
+		l.ready = nil
+	}
+	delivered := false
+	for _, v := range l.views {
+		if !v.running {
 			continue
 		}
-		delivered := false
-		for v := range l.views {
-			if v.deliver(name, &rt, video, key) {
-				delivered = true
-			}
-		}
-		if video && delivered {
-			if !l.recovery.IsZero() && p.Timestamp > l.last {
-				l.recovery = now.Add(10 * time.Second)
-				l.recovered = l.recovered || key
-			}
-			l.last = p.Timestamp
+		if v.video != nil && v.video.Codec.Name == name {
+			// A viewer may have rejoined while this keyframe was being parsed.
 			if key {
-				c.finishRecovery(i)
-				c.finishRecovery(1 - i)
+				v.syncVideo()
+				v.stopWaiting()
 			}
+			if v.feed == nil || v.pictureTimer != nil {
+				continue
+			}
+			v.feed.Input(new(*pkt))
+		} else if !writeRTP(v.Receivers, name, pkt) {
+			continue
 		}
+		v.Recv += len(pkt.Payload)
+		delivered = true
 	}
+	return delivered
 }
 
 // Descriptor-only access units are useful to DESCRIBE. A bare IDR alone is not.
@@ -264,57 +289,49 @@ func (p *Packet) lensCodec(avcc []byte) *core.Codec {
 		return nil
 	}
 	if p.CodecID == codecH265 {
-		v, s, pp := h265.GetParameterSet(codec.FmtpLine)
-		if len(v) == 0 || len(s) == 0 || len(pp) == 0 {
-			return nil
+		if v, s, pp := h265.GetParameterSet(codec.FmtpLine); len(v) != 0 && len(s) != 0 && len(pp) != 0 {
+			return codec
 		}
-	} else {
-		s, pp := h264.GetParameterSet(codec.FmtpLine)
-		if len(s) == 0 || len(pp) == 0 {
-			return nil
-		}
+	} else if s, pp := h264.GetParameterSet(codec.FmtpLine); len(s) != 0 && len(pp) != 0 {
+		return codec
 	}
-	return codec
+	return nil
 }
 
 func (l *lens) hasPlayingVideo() bool {
-	for v := range l.views {
-		if v.hasPicture {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(l.views, func(v *view) bool {
+		return v.feed != nil && v.pictureTimer == nil
+	})
 }
 
-// A pending probe still needs the video description before it can select tracks.
-func (l *lens) waitingForVideo() bool {
-	for v := range l.views {
-		if v.Medias == nil || v.pictureTimer != nil {
-			return true
-		}
-	}
-	return false
+// Each view selects its own tracks between probe and Start. A DESCRIBE
+// alone must not keep the camera stalled once the recovery deadline expires.
+func (l *lens) waitingForVideo(selecting bool) bool {
+	return slices.ContainsFunc(l.views, func(v *view) bool {
+		return v.Medias == nil || v.pictureTimer != nil || selecting && !v.running
+	})
 }
 
-func (c *camera) finishRecovery(i int) bool {
+func (c *camera) updateRecovery(i int) (stalled bool) {
 	l := &c.lenses[i]
-	if !l.recovered || c.lenses[1-i].waitingForVideo() {
+	if l.recovery.IsZero() {
 		return false
+	}
+	expired := time.Now().After(l.recovery)
+	if !l.recovered || c.lenses[1-i].waitingForVideo(!expired) {
+		return expired
 	}
 	l.recovered = false
 	l.recovery = time.Time{}
-	return true
+	return false
 }
 
 // The other lens' keyframe cannot mark the end of an older queued GOP on this lens.
-func (l *lens) accept(ms uint64, key bool, now time.Time) bool {
-	if !l.guarded {
-		return true
-	}
-	if ms < l.last && !l.rewound {
+func (l *lens) accept(ms uint64, key bool) bool {
+	if l.guarded && !l.rewound && ms < l.last {
 		l.rewound = true
 		l.recovered = false
-		l.recovery = now.Add(10 * time.Second)
+		l.recovery = time.Now().Add(10 * time.Second)
 	}
 	if l.rewound && key && ms > l.last {
 		l.rewound = false

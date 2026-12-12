@@ -25,7 +25,7 @@ func TestLensExpansionRewind(t *testing.T) {
 		{4052, true, true},
 		{4102, false, true},
 	} {
-		if got := l.accept(frame.ms, frame.key, time.Time{}); got != frame.want {
+		if got := l.accept(frame.ms, frame.key); got != frame.want {
 			t.Fatalf("timestamp %d: accepted %v, want %v", frame.ms, got, frame.want)
 		}
 		if frame.want {
@@ -99,6 +99,8 @@ func TestSharedLensLifetime(t *testing.T) {
 		primary, original := open("", 0)
 		picture(0)
 		secondary, track := open("&channel=2", 1)
+		viewer := func() *core.Sender { return core.NewSender(nil, track.Codec).WithParent(track) }
+		first := viewer()
 		picture(0) // the original recovers while the secondary is waiting for its first picture
 		if original.Packets != 2 {
 			t.Fatalf("original lens delivered %d pictures, want 2", original.Packets)
@@ -117,9 +119,29 @@ func TestSharedLensLifetime(t *testing.T) {
 		if wire.writes != 2 || wire.closes != 0 {
 			t.Fatalf("first stop: %d commands, %d closes; want 2 and 0", wire.writes, wire.closes)
 		}
+
+		// Only a gap in subscriptions requires a fresh keyframe. Both
+		// replacements use the cached track, with no intervening cleanup.
+		key := frame.Payload
+		frame.Payload = []byte{0, 0, 1, 2, 1, 0x80}
+		next := viewer()
+		first.Close()
 		picture(1)
-		if track.Packets != 4 {
-			t.Fatalf("surviving lens delivered %d pictures, want 4", track.Packets)
+		if next.Packets != 1 || track.Packets != 4 {
+			t.Fatal("overlapping viewers lost the surviving lens")
+		}
+		next.Close()
+
+		reopened := viewer()
+		defer reopened.Close()
+		picture(1)
+		if reopened.Packets != 0 {
+			t.Fatal("reopened track started with a delta frame")
+		}
+		frame.Payload = key
+		picture(1)
+		if reopened.Packets != 1 {
+			t.Fatal("missing keyframe after rejoin")
 		}
 		if err := secondary.Stop(); err != nil {
 			t.Fatal(err)
