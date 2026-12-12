@@ -234,12 +234,8 @@ func (c *camera) receive(p *Packet, audioTS *uint32) {
 	if l.codec == nil || l.codec.Name != name {
 		return
 	}
-	var key bool
-	if p.CodecID == codecH265 {
-		key = h265.IsKeyframe(rt.Payload)
-	} else {
-		key = h264.IsKeyframe(rt.Payload)
-	}
+	key := p.CodecID == codecH265 && h265.IsKeyframe(rt.Payload) ||
+		p.CodecID == codecH264 && h264.IsKeyframe(rt.Payload)
 	if key {
 		l.retry = false
 	}
@@ -268,10 +264,14 @@ func (c *camera) deliver(l *lens, name string, pkt *core.Packet, key bool) bool 
 			continue
 		}
 		if v.video != nil && v.video.Codec.Name == name {
-			if v.feed == nil || v.pictureTimer != nil && !key {
+			// A viewer may have rejoined while this keyframe was being parsed.
+			if key {
+				v.syncVideo()
+				v.stopWaiting()
+			}
+			if v.feed == nil || v.pictureTimer != nil {
 				continue
 			}
-			v.stopWaiting()
 			v.feed.Input(new(*pkt))
 		} else if !writeRTP(v.Receivers, name, pkt) {
 			continue
@@ -323,10 +323,7 @@ func (c *camera) finishRecovery(i int) bool {
 
 // The other lens' keyframe cannot mark the end of an older queued GOP on this lens.
 func (l *lens) accept(ms uint64, key bool) bool {
-	if !l.guarded {
-		return true
-	}
-	if ms < l.last && !l.rewound {
+	if l.guarded && !l.rewound && ms < l.last {
 		l.rewound = true
 		l.recovered = false
 		l.recovery = time.Now().Add(10 * time.Second)
