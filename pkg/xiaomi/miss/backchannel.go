@@ -1,6 +1,7 @@
 package miss
 
 import (
+	"errors"
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
@@ -84,6 +85,37 @@ type speaker struct {
 	busy  bool
 	timer *time.Timer
 	last  time.Time
+}
+
+func (v *view) AddTrack(m *core.Media, _ *core.Codec, track *core.Receiver) error {
+	c := v.camera
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if v.err != nil {
+		return v.err
+	}
+	if len(v.Senders) != 0 {
+		if c.speaker.owner == v && v.Senders[0].HasParent() {
+			return errors.New("xiaomi: speaker busy")
+		}
+		v.Senders[0].Close()
+	}
+	var s *core.Sender
+	s = c.client.speakerSender(m, track, func(codec uint32, data []byte) { v.write(s, codec, data) })
+	v.Senders = []*core.Sender{s}
+	s.WithParent(track).Start()
+	return nil
+}
+
+// StopUnusedTracks releases a disconnected microphone while video is still in use.
+func (v *view) StopUnusedTracks() {
+	v.camera.mu.Lock()
+	defer v.camera.mu.Unlock()
+	if len(v.Senders) != 0 && !v.Senders[0].HasParent() {
+		v.Senders[0].Close()
+		v.Senders = nil
+		v.stopSpeaker()
+	}
 }
 
 func (v *view) write(s *core.Sender, codec uint32, b []byte) {

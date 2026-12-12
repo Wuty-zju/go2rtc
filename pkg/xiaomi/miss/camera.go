@@ -22,7 +22,7 @@ type camera struct {
 	pool    *Cameras
 	id      cameraID
 	open    sync.Mutex // one dial or change of video mode at a time
-	mu      sync.Mutex // media and membership; never held over a device write
+	mu      sync.Mutex // media and membership after login
 	client  *Client
 	lenses  [2]lens
 	audio   *core.Codec
@@ -61,70 +61,73 @@ func (d *Cameras) Dial(u *url.URL) (core.Producer, error) {
 	if ch == "2" {
 		i = 1
 	}
+
+	var c *camera
 	for {
 		entry, _ := d.active.LoadOrStore(id, &camera{pool: d, id: id, done: make(chan struct{})})
-		c := entry.(*camera)
+		c = entry.(*camera)
 		c.open.Lock()
 		c.mu.Lock()
-		if c.err != nil {
-			c.mu.Unlock()
-			c.open.Unlock()
-			<-c.done
-			continue
-		}
-		first := c.client == nil
-		if first {
-			client, err := NewClient(u.String())
-			if err != nil || client.Protocol() != "cs2+tcp" {
-				d.active.CompareAndDelete(id, c)
-				c.err = io.EOF
-				close(c.done)
-				c.mu.Unlock()
-				c.open.Unlock()
-				if err != nil {
-					return nil, err
-				}
-				return dial(client, q)
-			}
-			c.client = client
-		}
-		l := &c.lenses[i]
-		quality := c.client.quality(q.Get("subtype"))
-		if l.quality != "" && l.quality != quality {
-			c.mu.Unlock()
-			c.open.Unlock()
-			return Dial(u.String())
-		}
-		request := l.quality == "" || l.retry
-		l.retry = false
-		if l.quality == "" {
-			l.quality = quality
-			l.ready = make(chan struct{})
-		}
-		v := &view{Connection: c.client.connection(), camera: c, index: i, done: make(chan struct{})}
-		l.views = append(l.views, v)
-		ready := l.ready
-		other := &c.lenses[1-i]
-		if request && other.hasPlayingVideo() {
-			other.guarded = true
-			other.recovered = false
-			other.recovery = time.Now().Add(10 * time.Second)
+		if c.err == nil {
+			break
 		}
 		c.mu.Unlock()
-
-		var err error
-		if request {
-			err = c.start()
-		}
 		c.open.Unlock()
-		if err != nil {
-			return nil, err
-		}
-		if first {
-			go c.read()
-		}
-		return v.probe(ready)
+		<-c.done
 	}
+
+	first := c.client == nil
+	if first {
+		client, err := NewClient(u.String())
+		if err != nil || client.Protocol() != "cs2+tcp" {
+			d.active.CompareAndDelete(id, c)
+			c.err = io.EOF
+			close(c.done)
+			c.mu.Unlock()
+			c.open.Unlock()
+			if err != nil {
+				return nil, err
+			}
+			return dial(client, q)
+		}
+		c.client = client
+	}
+	l := &c.lenses[i]
+	quality := c.client.quality(q.Get("subtype"))
+	if l.quality != "" && l.quality != quality {
+		c.mu.Unlock()
+		c.open.Unlock()
+		return Dial(u.String())
+	}
+	request := l.quality == "" || l.retry
+	l.retry = false
+	if l.quality == "" {
+		l.quality = quality
+		l.ready = make(chan struct{})
+	}
+	v := &view{Connection: c.client.connection(), camera: c, index: i, done: make(chan struct{})}
+	l.views = append(l.views, v)
+	ready := l.ready
+	other := &c.lenses[1-i]
+	if request && other.hasPlayingVideo() {
+		other.guarded = true
+		other.recovered = false
+		other.recovery = time.Now().Add(10 * time.Second)
+	}
+	c.mu.Unlock()
+
+	var err error
+	if request {
+		err = c.start()
+	}
+	c.open.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if first {
+		go c.read()
+	}
+	return v.probe(ready)
 }
 
 // The open lock serializes VideoStart commands, not media reads or probes.
@@ -198,7 +201,7 @@ func (c *camera) receive(p *Packet, audioTS *uint32) {
 	video := p.CodecID == codecH264 || p.CodecID == codecH265
 	index := int(p.Flags >> 24 & 1)
 	l := &c.lenses[index]
-	// An audio-only view needs no Annex B conversion. Keep probing or watching for a late retry keyframe.
+	// Only probing and late keyframes after a timeout need video without a track.
 	if video && l.ready == nil && !l.retry && !slices.ContainsFunc(l.views, (*view).hasVideoTrack) {
 		return
 	}
@@ -206,53 +209,57 @@ func (c *camera) receive(p *Packet, audioTS *uint32) {
 	if name == "" {
 		return
 	}
-	key := false
-	lenses := c.lenses[:]
-	if video {
-		lenses = lenses[index : index+1]
-		if l.codec == nil {
-			l.codec = p.lensCodec(rt.Payload)
+	if !video {
+		if c.audio == nil {
+			c.audio = p.audioCodec()
 		}
-		if p.CodecID == codecH265 {
-			key = h265.IsKeyframe(rt.Payload)
-		} else {
-			key = h264.IsKeyframe(rt.Payload)
+		for i := range c.lenses {
+			c.deliver(&c.lenses[i], name, &rt, false)
 		}
-		key = key && l.codec != nil && name == l.codec.Name
-		if key {
-			l.retry = false
-		}
-	} else if c.audio == nil {
-		c.audio = p.audioCodec()
+		return
 	}
-	for i := range lenses {
-		l := &lenses[i]
-		if l.ready != nil && l.codec != nil && (c.audio != nil || c.id.audio == "0") {
-			close(l.ready)
-			l.ready = nil
-		}
 
-		if video && !l.accept(p.Timestamp, key) {
-			continue
-		}
-		delivered := false
-		for _, v := range l.views {
-			if v.deliver(name, &rt, key) {
-				delivered = true
-			}
-		}
-		if video && delivered {
-			if !l.recovery.IsZero() && p.Timestamp > l.last {
-				l.recovery = time.Now().Add(10 * time.Second)
-				l.recovered = l.recovered || key
-			}
-			l.last = p.Timestamp
-			if key {
-				c.finishRecovery(index)
-				c.finishRecovery(1 - index)
-			}
+	if l.codec == nil {
+		l.codec = p.lensCodec(rt.Payload)
+	}
+	if l.codec == nil || l.codec.Name != name {
+		return
+	}
+	var key bool
+	if p.CodecID == codecH265 {
+		key = h265.IsKeyframe(rt.Payload)
+	} else {
+		key = h264.IsKeyframe(rt.Payload)
+	}
+	if key {
+		l.retry = false
+	}
+	if !l.accept(p.Timestamp, key) || !c.deliver(l, name, &rt, key) {
+		return
+	}
+	if !l.recovery.IsZero() && p.Timestamp > l.last {
+		l.recovery = time.Now().Add(10 * time.Second)
+		l.recovered = l.recovered || key
+	}
+	l.last = p.Timestamp
+	if key {
+		c.finishRecovery(index)
+		c.finishRecovery(1 - index)
+	}
+}
+
+func (c *camera) deliver(l *lens, name string, pkt *core.Packet, key bool) bool {
+	if l.ready != nil && l.codec != nil && (c.audio != nil || c.id.audio == "0") {
+		close(l.ready)
+		l.ready = nil
+	}
+	delivered := false
+	for _, v := range l.views {
+		if v.deliver(name, pkt, key) {
+			delivered = true
 		}
 	}
+	return delivered
 }
 
 // Descriptor-only access units are useful to DESCRIBE. A bare IDR alone is not.
@@ -272,22 +279,16 @@ func (p *Packet) lensCodec(avcc []byte) *core.Codec {
 }
 
 func (l *lens) hasPlayingVideo() bool {
-	for _, v := range l.views {
-		if v.running && v.pictureTimer == nil && v.hasVideoTrack() {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(l.views, func(v *view) bool {
+		return v.running && v.pictureTimer == nil && v.hasVideoTrack()
+	})
 }
 
 // A pending probe still needs the video description before it can select tracks.
 func (l *lens) waitingForVideo() bool {
-	for _, v := range l.views {
-		if v.Medias == nil || v.pictureTimer != nil {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(l.views, func(v *view) bool {
+		return v.Medias == nil || v.pictureTimer != nil
+	})
 }
 
 func (c *camera) finishRecovery(i int) bool {
