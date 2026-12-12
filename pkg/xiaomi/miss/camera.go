@@ -191,11 +191,16 @@ func (c *camera) read() {
 }
 
 func (c *camera) receive(p *Packet, audioTS *uint32) {
-	// During concurrent negotiation the next packet may arrive before
-	// StopUnusedTracks. Even audio can advance a recovery deadline.
+	// A new viewer can join before the next packet. Check both lenses'
+	// subscriptions before routing, even if this packet will be dropped.
 	for i := range c.lenses {
+		running := false
 		for _, v := range c.lenses[i].views {
 			v.syncVideo()
+			running = running || v.running
+		}
+		if running {
+			c.finishRecovery(1 - i)
 		}
 	}
 	for i := range c.lenses {
@@ -214,9 +219,7 @@ func (c *camera) receive(p *Packet, audioTS *uint32) {
 			c.audio = p.audioCodec()
 		}
 		for i := range c.lenses {
-			if c.deliver(&c.lenses[i], name, &rt, false) {
-				c.finishRecovery(1 - i)
-			}
+			c.deliver(&c.lenses[i], name, &rt, false)
 		}
 		return
 	}
