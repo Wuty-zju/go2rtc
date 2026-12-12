@@ -191,6 +191,13 @@ func (c *camera) read() {
 }
 
 func (c *camera) receive(p *Packet, audioTS *uint32) {
+	// During concurrent negotiation the next packet may arrive before
+	// StopUnusedTracks. Even audio can advance a recovery deadline.
+	for i := range c.lenses {
+		for _, v := range c.lenses[i].views {
+			v.syncVideo()
+		}
+	}
 	for i := range c.lenses {
 		l := &c.lenses[i]
 		if !l.recovery.IsZero() && time.Now().After(l.recovery) && !c.finishRecovery(i) {
@@ -202,7 +209,7 @@ func (c *camera) receive(p *Packet, audioTS *uint32) {
 	index := int(p.Flags >> 24 & 1)
 	l := &c.lenses[index]
 	// Only probing and late keyframes after a timeout need video without a track.
-	if video && l.ready == nil && !l.retry && !slices.ContainsFunc(l.views, (*view).hasVideoTrack) {
+	if video && l.ready == nil && !l.retry && !slices.ContainsFunc(l.views, func(v *view) bool { return v.feed != nil }) {
 		return
 	}
 	name, rt := p.rtp(audioTS)
@@ -280,7 +287,7 @@ func (p *Packet) lensCodec(avcc []byte) *core.Codec {
 
 func (l *lens) hasPlayingVideo() bool {
 	return slices.ContainsFunc(l.views, func(v *view) bool {
-		return v.running && v.pictureTimer == nil && v.hasVideoTrack()
+		return v.feed != nil && v.pictureTimer == nil
 	})
 }
 

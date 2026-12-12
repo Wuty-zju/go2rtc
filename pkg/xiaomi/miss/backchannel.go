@@ -107,10 +107,12 @@ func (v *view) AddTrack(m *core.Media, _ *core.Codec, track *core.Receiver) erro
 	return nil
 }
 
-// StopUnusedTracks releases a disconnected microphone while video is still in use.
+// The connection can outlive a video subscription or a microphone.
 func (v *view) StopUnusedTracks() {
 	v.camera.mu.Lock()
 	defer v.camera.mu.Unlock()
+	v.managed = true
+	v.syncVideo()
 	if len(v.Senders) != 0 && !v.Senders[0].HasParent() {
 		v.Senders[0].Close()
 		v.Senders = nil
