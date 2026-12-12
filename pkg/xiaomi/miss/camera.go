@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"net/url"
+	"slices"
 	"sync"
 	"time"
 
@@ -31,7 +32,7 @@ type camera struct {
 }
 
 type lens struct {
-	views   map[*view]struct{}
+	views   []*view
 	quality string
 	codec   *core.Codec
 	ready   chan struct{} // open until both descriptors are available
@@ -99,11 +100,10 @@ func (d *Cameras) Dial(u *url.URL) (core.Producer, error) {
 		if l.quality == "" {
 			l.quality = quality
 			l.ready = make(chan struct{})
-			l.views = make(map[*view]struct{})
 		}
 		v := &view{Connection: c.client.connection(nil), camera: c, index: i, done: make(chan struct{})}
 		v.Transport = nil // only the last view closes the device.
-		l.views[v] = struct{}{}
+		l.views = append(l.views, v)
 		ready := l.ready
 		other := &c.lenses[1-i]
 		if request && other.hasPlayingVideo() {
@@ -186,10 +186,9 @@ func (c *camera) read() {
 }
 
 func (c *camera) receive(p *Packet, audioTS *uint32) {
-	now := time.Now()
 	for i := range c.lenses {
 		l := &c.lenses[i]
-		if !l.recovery.IsZero() && now.After(l.recovery) && !c.finishRecovery(i) {
+		if !l.recovery.IsZero() && time.Now().After(l.recovery) && !c.finishRecovery(i) {
 			c.retire(errors.New("xiaomi: original lens stalled on expansion"), false)
 			return
 		}
@@ -197,8 +196,8 @@ func (c *camera) receive(p *Packet, audioTS *uint32) {
 	video := p.CodecID == codecH264 || p.CodecID == codecH265
 	index := int(p.Flags >> 24 & 1)
 	l := &c.lenses[index]
-	// A late keyframe on an idle lens can still cancel a pending retry.
-	if video && len(l.views) == 0 && !l.retry {
+	// An audio-only view needs no Annex B conversion. Keep probing or watching for a late retry keyframe.
+	if video && l.ready == nil && !l.retry && !slices.ContainsFunc(l.views, (*view).hasVideoTrack) {
 		return
 	}
 	name, rt := p.rtp(audioTS)
@@ -231,18 +230,18 @@ func (c *camera) receive(p *Packet, audioTS *uint32) {
 			l.ready = nil
 		}
 
-		if video && !l.accept(p.Timestamp, key, now) {
+		if video && !l.accept(p.Timestamp, key) {
 			continue
 		}
 		delivered := false
-		for v := range l.views {
+		for _, v := range l.views {
 			if v.deliver(name, &rt, key) {
 				delivered = true
 			}
 		}
 		if video && delivered {
 			if !l.recovery.IsZero() && p.Timestamp > l.last {
-				l.recovery = now.Add(10 * time.Second)
+				l.recovery = time.Now().Add(10 * time.Second)
 				l.recovered = l.recovered || key
 			}
 			l.last = p.Timestamp
@@ -271,7 +270,7 @@ func (p *Packet) lensCodec(avcc []byte) *core.Codec {
 }
 
 func (l *lens) hasPlayingVideo() bool {
-	for v := range l.views {
+	for _, v := range l.views {
 		if v.running && v.pictureTimer == nil && v.hasVideoTrack() {
 			return true
 		}
@@ -281,7 +280,7 @@ func (l *lens) hasPlayingVideo() bool {
 
 // A pending probe still needs the video description before it can select tracks.
 func (l *lens) waitingForVideo() bool {
-	for v := range l.views {
+	for _, v := range l.views {
 		if v.Medias == nil || v.pictureTimer != nil {
 			return true
 		}
@@ -300,14 +299,14 @@ func (c *camera) finishRecovery(i int) bool {
 }
 
 // The other lens' keyframe cannot mark the end of an older queued GOP on this lens.
-func (l *lens) accept(ms uint64, key bool, now time.Time) bool {
+func (l *lens) accept(ms uint64, key bool) bool {
 	if !l.guarded {
 		return true
 	}
 	if ms < l.last && !l.rewound {
 		l.rewound = true
 		l.recovered = false
-		l.recovery = now.Add(10 * time.Second)
+		l.recovery = time.Now().Add(10 * time.Second)
 	}
 	if l.rewound && key && ms > l.last {
 		l.rewound = false

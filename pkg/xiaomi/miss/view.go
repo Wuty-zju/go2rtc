@@ -104,7 +104,7 @@ func (v *view) detach(err error) {
 	c := v.camera
 	v.err = err
 	l := &c.lenses[v.index]
-	delete(l.views, v)
+	l.views = slices.DeleteFunc(l.views, func(other *view) bool { return other == v })
 	c.finishRecovery(1 - v.index)
 	close(v.done)
 	if v.pictureTimer != nil {
@@ -178,9 +178,8 @@ func (v *view) deliver(name string, p *core.Packet, key bool) bool {
 			v.pictureTimer.Stop()
 			v.pictureTimer = nil
 		}
-		pkt := *p // consumers may rewrite their RTP header
-		r.WriteRTP(&pkt)
-		v.Recv += len(pkt.Payload)
+		r.Input(new(*p)) // consumers may rewrite their RTP header
+		v.Recv += len(p.Payload)
 		return true
 	}
 	return false

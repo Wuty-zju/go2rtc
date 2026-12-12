@@ -25,7 +25,7 @@ func TestLensExpansionRewind(t *testing.T) {
 		{4052, true, true},
 		{4102, false, true},
 	} {
-		if got := l.accept(frame.ms, frame.key, time.Time{}); got != frame.want {
+		if got := l.accept(frame.ms, frame.key); got != frame.want {
 			t.Fatalf("timestamp %d: accepted %v, want %v", frame.ms, got, frame.want)
 		}
 		if frame.want {
