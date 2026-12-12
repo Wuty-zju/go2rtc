@@ -40,21 +40,19 @@ func dial(client *Client, query url.Values) (core.Producer, error) {
 		return nil, err
 	}
 
-	return &Producer{
-		Connection: client.connection(medias),
-		client:     client,
-	}, nil
+	conn := client.connection()
+	conn.Medias = medias
+	conn.Transport = client
+	return &Producer{Connection: conn, client: client}, nil
 }
 
-func (c *Client) connection(medias []*core.Media) core.Connection {
+func (c *Client) connection() core.Connection {
 	return core.Connection{
 		ID:         core.NewID(),
 		FormatName: "xiaomi/miss",
 		Protocol:   c.Protocol(),
 		RemoteAddr: c.RemoteAddr().String(),
 		UserAgent:  c.Version(),
-		Medias:     medias,
-		Transport:  c,
 	}
 }
 

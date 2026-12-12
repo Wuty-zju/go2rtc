@@ -101,8 +101,7 @@ func (d *Cameras) Dial(u *url.URL) (core.Producer, error) {
 			l.quality = quality
 			l.ready = make(chan struct{})
 		}
-		v := &view{Connection: c.client.connection(nil), camera: c, index: i, done: make(chan struct{})}
-		v.Transport = nil // only the last view closes the device.
+		v := &view{Connection: c.client.connection(), camera: c, index: i, done: make(chan struct{})}
 		l.views = append(l.views, v)
 		ready := l.ready
 		other := &c.lenses[1-i]
@@ -115,36 +114,39 @@ func (d *Cameras) Dial(u *url.URL) (core.Producer, error) {
 
 		var err error
 		if request {
-			// Incoming video refreshes the transport deadline even when a control write is stuck.
-			deadline := time.AfterFunc(15*time.Second, func() {
-				c.mu.Lock()
-				defer c.mu.Unlock()
-				c.retire(errors.New("xiaomi: video start timed out"), false)
-			})
-			if other.quality == "" {
-				err = c.client.StartMedia(ch, quality, audio)
-			} else {
-				err = c.client.startBoth(c.lenses[0].quality, c.lenses[1].quality, audio)
-			}
-			if !deadline.Stop() {
-				<-c.done
-				err = c.err
-			}
+			err = c.start()
 		}
+		c.open.Unlock()
 		if err != nil {
-			c.mu.Lock()
-			c.retire(err, false)
-			c.mu.Unlock()
-			c.open.Unlock()
-			<-c.done
 			return nil, err
 		}
 		if first {
 			go c.read()
 		}
-		c.open.Unlock()
 		return v.probe(ready)
 	}
+}
+
+// The open lock serializes VideoStart commands, not media reads or probes.
+func (c *camera) start() error {
+	fail := func(err error) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.retire(err, false)
+	}
+	// Incoming video refreshes the transport deadline even when a control write is stuck.
+	deadline := time.AfterFunc(15*time.Second, func() {
+		fail(errors.New("xiaomi: video start timed out"))
+	})
+	err := c.client.startVideo(c.lenses[0].quality, c.lenses[1].quality, c.id.audio)
+	if err != nil {
+		fail(err)
+	}
+	if !deadline.Stop() || err != nil {
+		<-c.done
+		return c.err
+	}
+	return nil
 }
 
 // Called under mu. Keep the retired slot occupied until Close has interrupted any pending write.
