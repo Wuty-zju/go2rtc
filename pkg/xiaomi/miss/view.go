@@ -133,15 +133,13 @@ func (v *view) stop(reason error) {
 	c.mu.Lock()
 	v.detach(reason)
 	_ = v.Connection.Stop()
+	if c.err == nil && c.speaker.owner == v && !c.speaker.busy {
+		c.releaseSpeaker()
+	}
 	retiring := c.err != nil
 	c.mu.Unlock()
 	if retiring {
 		<-c.done
-	} else if c.speaker.TryLock() {
-		if c.speaker.owner == v {
-			c.releaseSpeaker()
-		}
-		c.speaker.Unlock()
 	}
 }
 
@@ -161,7 +159,7 @@ func (v *view) AddTrack(m *core.Media, _ *core.Codec, track *core.Receiver) erro
 	var s *core.Sender
 	s = c.client.speakerSender(m, track, func(codec uint32, data []byte) { v.write(s, codec, data) })
 	v.Senders = []*core.Sender{s}
-	s.HandleRTP(track)
+	s.WithParent(track).Start()
 	return nil
 }
 

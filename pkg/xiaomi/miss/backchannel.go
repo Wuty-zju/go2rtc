@@ -2,7 +2,6 @@ package miss
 
 import (
 	"slices"
-	"sync"
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
@@ -18,7 +17,10 @@ func (p *Producer) AddTrack(media *core.Media, _ *core.Codec, track *core.Receiv
 	// TODO: check this!!!
 	time.Sleep(time.Second)
 
-	sender := p.client.speakerSender(media, track, func(codec uint32, data []byte) { p.Send += len(data); _ = p.client.WriteAudio(codec, data) })
+	sender := p.client.speakerSender(media, track, func(codec uint32, data []byte) {
+		p.Send += len(data)
+		_ = p.client.WriteAudio(codec, data)
+	})
 	sender.HandleRTP(track)
 	p.Senders = append(p.Senders, sender)
 	return nil
@@ -76,73 +78,63 @@ func (c *Client) speakerSender(media *core.Media, track *core.Receiver, write fu
 	return sender
 }
 
+// The two lenses share one speaker. The camera mutex protects its state,
+// but must never be held during a device write.
 type speaker struct {
-	sync.Mutex       // a blocked audio write must never hold the media lock
-	owner      *view // read under the speaker mutex or camera.mu, updated under both
-	timer      *time.Timer
-	last       time.Time
+	owner *view
+	busy  bool
+	timer *time.Timer
+	last  time.Time
 }
 
 func (v *view) write(s *core.Sender, codec uint32, b []byte) {
-	if len(b) == 0 {
-		return
-	}
 	c := v.camera
-	sp := &c.speaker
-	sp.Lock()
-	defer sp.Unlock()
 	c.mu.Lock()
-	owner := sp.owner
-	live := c.err == nil && v.err == nil && slices.Contains(v.Senders, s)
-	available := owner == nil || owner == v || owner.err != nil
-	if !live || !available {
-		c.mu.Unlock()
+	defer c.mu.Unlock()
+	sp := &c.speaker
+	if len(b) == 0 || c.err != nil || v.err != nil || !slices.Contains(v.Senders, s) {
 		return
 	}
-	sp.owner = v
-	c.mu.Unlock()
-	if owner != v {
-		if owner != nil {
-			_ = c.client.StopSpeaker()
-		}
+	// Never queue another microphone behind a slow command or audio write.
+	if sp.busy || sp.owner != nil && sp.owner != v {
+		return
+	}
+	sp.busy = true
+	if sp.owner == nil {
+		sp.owner = v
+		c.mu.Unlock()
 		err := c.client.StartSpeaker()
 		c.mu.Lock()
-		if err != nil || c.err != nil {
-			sp.owner = nil
-			c.mu.Unlock()
+		if err != nil {
+			sp.owner, sp.busy = nil, false
 			return
 		}
-		// The view can leave while the speaker is starting.
-		departed := v.err != nil
+	}
+
+	// The view can leave while the speaker is starting.
+	var err error
+	if c.err == nil && v.err == nil {
 		c.mu.Unlock()
-		if departed {
-			c.releaseSpeaker()
-			return
+		err = c.client.WriteAudio(codec, b)
+		c.mu.Lock()
+		if err == nil {
+			v.Send += len(b)
 		}
 	}
-	err := c.client.WriteAudio(codec, b)
-	c.mu.Lock()
-	dead, departed := c.err != nil, v.err != nil
-	if err == nil {
-		v.Send += len(b)
-	}
-	c.mu.Unlock()
-	if dead {
+	sp.busy = false
+	if c.err != nil {
 		return
 	}
-	if err != nil || departed {
+	if err != nil || v.err != nil {
 		c.releaseSpeaker()
 		return
 	}
 	sp.last = time.Now()
 	if sp.timer == nil {
 		sp.timer = time.AfterFunc(time.Second, func() {
-			sp.Lock()
-			defer sp.Unlock()
 			c.mu.Lock()
-			dead := c.err != nil
-			c.mu.Unlock()
-			if !dead && sp.owner != nil && time.Since(sp.last) >= time.Second {
+			defer c.mu.Unlock()
+			if c.err == nil && !sp.busy && sp.owner != nil && time.Since(sp.last) >= time.Second {
 				c.releaseSpeaker()
 			}
 		})
@@ -151,13 +143,15 @@ func (v *view) write(s *core.Sender, codec uint32, b []byte) {
 	}
 }
 
+// Called under mu. A pending write releases the speaker itself on return.
 func (c *camera) releaseSpeaker() {
 	sp := &c.speaker
 	if sp.timer != nil {
 		sp.timer.Stop()
 	}
-	c.mu.Lock()
-	sp.owner = nil
+	sp.owner, sp.busy = nil, true
 	c.mu.Unlock()
 	_ = c.client.StopSpeaker()
+	c.mu.Lock()
+	sp.busy = false
 }

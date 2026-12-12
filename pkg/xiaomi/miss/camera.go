@@ -153,14 +153,14 @@ func (c *camera) retire(err error, graceful bool) {
 		return
 	}
 	c.err = err
+	stop := graceful && !c.speaker.busy
 	go func() {
-		if graceful && c.speaker.TryLock() {
+		if stop {
 			_ = c.client.SetDeadline(time.Now().Add(time.Second))
 			if c.speaker.owner != nil {
-				c.releaseSpeaker()
+				_ = c.client.StopSpeaker()
 			}
 			_ = c.client.StopMedia()
-			c.speaker.Unlock()
 		}
 		_ = c.client.Close()
 		c.pool.active.CompareAndDelete(c.id, c)
