@@ -221,7 +221,9 @@ func (c *camera) receive(p *Packet, audioTS *uint32) {
 			c.audio = p.audioCodec()
 		}
 		for i := range c.lenses {
-			c.deliver(&c.lenses[i], name, &rt, false)
+			if c.deliver(&c.lenses[i], name, &rt, false) {
+				c.finishRecovery(1 - i)
+			}
 		}
 		return
 	}
