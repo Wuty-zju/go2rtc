@@ -205,18 +205,11 @@ func (c *camera) receive(p *Packet, audioTS *uint32) {
 			return
 		}
 	}
-	video := p.CodecID == codecH264 || p.CodecID == codecH265
-	index := int(p.Flags >> 24 & 1)
-	l := &c.lenses[index]
-	// Only probing and late keyframes after a timeout need video without a track.
-	if video && l.ready == nil && !l.retry && !slices.ContainsFunc(l.views, func(v *view) bool { return v.feed != nil }) {
-		return
-	}
-	name, rt := p.rtp(audioTS)
-	if name == "" {
-		return
-	}
-	if !video {
+	if p.CodecID != codecH264 && p.CodecID != codecH265 {
+		name, rt := p.rtp(audioTS)
+		if name == "" {
+			return
+		}
 		if c.audio == nil {
 			c.audio = p.audioCodec()
 		}
@@ -228,6 +221,14 @@ func (c *camera) receive(p *Packet, audioTS *uint32) {
 		return
 	}
 
+	// On 082ac1 only video packets carry the lens in bit 24.
+	index := int(p.Flags >> 24 & 1)
+	l := &c.lenses[index]
+	// Only probing and late keyframes after a timeout need video without a track.
+	if l.ready == nil && !l.retry && !slices.ContainsFunc(l.views, func(v *view) bool { return v.feed != nil }) {
+		return
+	}
+	name, rt := p.rtp(audioTS)
 	if l.codec == nil {
 		l.codec = p.lensCodec(rt.Payload)
 	}
