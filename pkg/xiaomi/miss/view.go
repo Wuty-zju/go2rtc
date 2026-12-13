@@ -155,7 +155,7 @@ func (v *view) leaveVideo() {
 	l := &v.camera.lenses[v.index]
 	if !l.hasPlayingVideo() {
 		l.last = 0
-		l.rewound, l.guarded, l.recovered = false, false, false
+		l.rewound, l.recovered = false, false
 		l.recovery = time.Time{}
 	}
 }

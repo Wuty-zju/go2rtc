@@ -37,11 +37,10 @@ type lens struct {
 	codec   *core.Codec
 	ready   chan struct{} // open until both descriptors are available
 	retry   bool
-	// A second VideoStart can return pictures from before the original viewer's last picture.
-	guarded, rewound bool
-	last             uint64
-	recovery         time.Time
-	recovered        bool // delivered a forward keyframe since the last expansion or rewind
+
+	rewound, recovered bool
+	last               uint64
+	recovery           time.Time // start of the current recovery window
 }
 
 // Dial shares only freshly cloud-authorized CS2 cameras.
@@ -107,9 +106,8 @@ func (d *Cameras) Dial(u *url.URL) (core.Producer, error) {
 	ready := l.ready
 	other := &c.lenses[1-i]
 	if request && other.hasPlayingVideo() {
-		other.guarded = true
 		other.recovered = false
-		other.recovery = time.Now().Add(10 * time.Second)
+		other.recovery = time.Now()
 	}
 	c.mu.Unlock()
 
@@ -230,7 +228,7 @@ func (c *camera) receive(p *Packet, audioTS *uint32) {
 		return
 	}
 	if !l.recovery.IsZero() && p.Timestamp > l.last {
-		l.recovery = time.Now().Add(10 * time.Second)
+		l.recovery = time.Now()
 		l.recovered = l.recovered || key
 	}
 	l.last = p.Timestamp
@@ -304,24 +302,22 @@ func (c *camera) updateRecovery(i int) (stalled bool) {
 	if l.recovery.IsZero() {
 		return false
 	}
-	expired := time.Now().After(l.recovery)
+	expired := time.Since(l.recovery) > 10*time.Second
 	if !l.recovered || c.lenses[1-i].waitingForVideo(!expired) {
 		return expired
 	}
-	l.recovered = false
 	l.recovery = time.Time{}
 	return false
 }
 
-// The other lens' keyframe cannot mark the end of an older queued GOP on this lens.
+// A second VideoStart can replay an old GOP even after the lens has recovered.
 func (l *lens) accept(ms uint64, key bool) bool {
-	if l.guarded && !l.rewound && ms < l.last {
+	if l.rewound {
+		l.rewound = !key || ms <= l.last
+	} else if ms < l.last && (l.recovered || !l.recovery.IsZero()) {
 		l.rewound = true
 		l.recovered = false
-		l.recovery = time.Now().Add(10 * time.Second)
-	}
-	if l.rewound && key && ms > l.last {
-		l.rewound = false
+		l.recovery = time.Now()
 	}
 	return !l.rewound
 }

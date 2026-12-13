@@ -13,7 +13,7 @@ import (
 func TestLensExpansionRewind(t *testing.T) {
 	// On 082ac1 the first lens replayed 656 ms after the second VideoStart.
 	// A queued forward keyframe can still precede that replay.
-	l := lens{guarded: true, last: 3652}
+	l := lens{last: 3652, recovered: true}
 	for _, frame := range []struct {
 		ms        uint64
 		key, want bool
