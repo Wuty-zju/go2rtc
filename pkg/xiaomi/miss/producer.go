@@ -32,59 +32,40 @@ func Dial(rawURL string) (core.Producer, error) {
 	if err != nil {
 		return nil, err
 	}
-	query := u.Query()
+	return dial(u.Host, u.Query())
+}
+
+func dial(host string, query url.Values) (core.Producer, error) {
 	if query.Get("channel") == "all" {
 		return nil, fmt.Errorf("xiaomi: use two sources and channel=2 for the second lens")
 	}
-	if err = ValidatePtime(query); err != nil {
+	if err := ValidatePtime(query); err != nil {
 		return nil, err
 	}
-	client, err := NewClient(rawURL)
+	client, err := newClient(host, query)
 	if err != nil {
 		return nil, err
 	}
 
-	return dial(client, query)
-}
-
-func dial(client *Client, query url.Values) (core.Producer, error) {
-	err := client.StartMedia(query.Get("channel"), query.Get("subtype"), query.Get("audio"))
-	if err != nil {
-		_ = client.Close()
-		return nil, err
+	audio, ptime := query.Get("audio"), query.Has("ptime")
+	var conn core.Connection
+	if err = client.StartMedia(query.Get("channel"), query.Get("subtype"), audio); err == nil {
+		conn, err = probe(client, audio != "0", ptime)
 	}
-
-	medias, err := probe(client, query.Get("audio") != "0", query.Has("ptime"))
 	if err != nil {
 		_ = client.Close()
 		return nil, err
 	}
 
-	return &Producer{
-		Connection: client.connection(medias),
-		client:     client,
-		opus20:     query.Has("ptime"),
-	}, nil
+	conn.Transport = client
+	return &Producer{Connection: conn, client: client, opus20: ptime}, nil
 }
 
-func (c *Client) connection(medias []*core.Media) core.Connection {
-	return core.Connection{
-		ID:         core.NewID(),
-		FormatName: "xiaomi/miss",
-		Protocol:   c.Protocol(),
-		RemoteAddr: c.RemoteAddr().String(),
-		UserAgent:  c.Version(),
-		Medias:     medias,
-		Transport:  c,
-	}
-}
-
-func probe(client *Client, audio, ptime bool) ([]*core.Media, error) {
+func probe(client *Client, audio, ptime bool) (core.Connection, error) {
 	_ = client.SetDeadline(time.Now().Add(15 * time.Second))
 
 	var vcodec, acodec *core.Codec
-
-	for {
+	for vcodec == nil || audio && acodec == nil {
 		pkt, err := client.ReadPacket()
 		if err != nil {
 			if vcodec != nil {
@@ -92,7 +73,7 @@ func probe(client *Client, audio, ptime bool) ([]*core.Media, error) {
 			} else if acodec != nil {
 				err = fmt.Errorf("no video")
 			}
-			return nil, fmt.Errorf("xiaomi: probe: %w", err)
+			return core.Connection{}, fmt.Errorf("xiaomi: probe: %w", err)
 		}
 
 		switch pkt.CodecID {
@@ -104,22 +85,18 @@ func probe(client *Client, audio, ptime bool) ([]*core.Media, error) {
 			if acodec == nil {
 				acodec = pkt.audioCodec()
 				if ptime && acodec != nil && !pkt.supportsOpus20() {
-					return nil, fmt.Errorf("xiaomi: ptime requires Opus audio with 20 ms frames")
+					return core.Connection{}, fmt.Errorf("xiaomi: ptime requires Opus audio with 20 ms frames")
 				}
 			}
-		}
-
-		if vcodec != nil && (acodec != nil || !audio) {
-			break
 		}
 	}
 
 	_ = client.SetDeadline(time.Time{})
 
-	return mediaTracks(vcodec, acodec), nil
+	return client.connection(vcodec, acodec), nil
 }
 
-func mediaTracks(vcodec, acodec *core.Codec) []*core.Media {
+func (c *Client) connection(vcodec, acodec *core.Codec) core.Connection {
 	medias := []*core.Media{
 		{
 			Kind:      core.KindVideo,
@@ -142,7 +119,14 @@ func mediaTracks(vcodec, acodec *core.Codec) []*core.Media {
 		})
 	}
 
-	return medias
+	return core.Connection{
+		ID:         core.NewID(),
+		FormatName: "xiaomi/miss",
+		Protocol:   c.Protocol(),
+		RemoteAddr: c.RemoteAddr().String(),
+		UserAgent:  c.Version(),
+		Medias:     medias,
+	}
 }
 
 func (p *Producer) GetTrack(m *core.Media, codec *core.Codec) (*core.Receiver, error) {
@@ -196,21 +180,27 @@ func (p *Producer) Start() error {
 		}
 		p.tracks.Lock()
 		p.Recv += len(pkt.Payload)
-		for _, recv := range p.Receivers {
-			if name == "" || recv.Codec.Name != name {
-				continue
+
+		if repack {
+			for i := range batch.frames {
+				frame := batch.frame(out, i)
+				writeRTP(p.Receivers, name, &frame)
 			}
-			if repack {
-				for i := range batch.frames {
-					recv.WriteRTP(new(batch.frame(out, i)))
-				}
-			} else {
-				recv.WriteRTP(new(out))
-			}
-			break
+		} else if name != "" {
+			writeRTP(p.Receivers, name, &out)
 		}
 		p.tracks.Unlock()
 	}
+}
+
+func writeRTP(tracks []*core.Receiver, name string, pkt *core.Packet) bool {
+	for _, r := range tracks {
+		if r.Codec.Name == name {
+			r.Input(new(*pkt)) // consumers may rewrite their RTP header
+			return true
+		}
+	}
+	return false
 }
 
 func (p *Packet) videoCodec(avcc []byte) *core.Codec {

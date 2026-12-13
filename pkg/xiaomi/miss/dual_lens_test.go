@@ -35,7 +35,7 @@ func TestDualLensStartMedia(t *testing.T) {
 	for _, audio := range []int{0, 1} {
 		wire := new(startCommand)
 		client := &Client{Conn: wire, key: make([]byte, 32)}
-		if err := client.startBoth("3", "2", strconv.Itoa(audio)); err != nil {
+		if err := client.startVideo("3", "2", strconv.Itoa(audio)); err != nil {
 			t.Fatal(err)
 		}
 		data, err := crypto.Decode(wire.payload, client.key)

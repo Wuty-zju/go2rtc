@@ -282,7 +282,7 @@ func TestPairedViewsShareSpeaker(t *testing.T) {
 	var views []*view
 	for _, i := range []int{1, 0} {
 		v := &view{camera: c, index: i, done: make(chan struct{})}
-		c.lenses[i].views = map[*view]struct{}{v: {}}
+		c.lenses[i].views = []*view{v}
 		if err := v.AddTrack(speaker, speaker.Codecs[0], core.NewReceiver(nil, speaker.Codecs[0])); err != nil {
 			t.Fatal(err)
 		}

@@ -2,6 +2,7 @@ package miss
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -42,22 +43,23 @@ func NewClient(rawURL string) (*Client, error) {
 		return nil, err
 	}
 
+	return newClient(u.Host, u.Query())
+}
+
+func newClient(host string, query url.Values) (*Client, error) {
 	// 1. Check if we can create shared key.
-	query := u.Query()
 	key, err := crypto.CalcSharedKey(query.Get("device_public"), query.Get("client_private"))
 	if err != nil {
 		return nil, err
 	}
 
-	model := query.Get("model")
-
 	// 2. Check if this vendor supported.
 	var conn Conn
 	switch s := query.Get("vendor"); s {
 	case "cs2":
-		conn, err = cs2.Dial(u.Host, query.Get("transport"))
+		conn, err = cs2.Dial(host, query.Get("transport"))
 	case "tutk":
-		conn, err = tutk.Dial(u.Host, query.Get("uid"), "Miss", "client")
+		conn, err = tutk.Dial(host, query.Get("uid"), "Miss", "client")
 	default:
 		err = fmt.Errorf("miss: unsupported vendor %s", s)
 	}
@@ -72,7 +74,7 @@ func NewClient(rawURL string) (*Client, error) {
 		return nil, err
 	}
 
-	return &Client{Conn: conn, key: key, model: model, subdid: query.Get("subdid")}, nil
+	return &Client{Conn: conn, key: key, model: query.Get("model"), subdid: query.Get("subdid")}, nil
 }
 
 type Client struct {
@@ -178,15 +180,10 @@ func (c *Client) StartMedia(channel, quality, audio string) error {
 	}
 
 	quality = c.quality(quality)
-
-	data := binary.BigEndian.AppendUint32(nil, cmdVideoStart)
-	switch channel {
-	case "", "0":
-		data = fmt.Appendf(data, `{"videoquality":%s,"enableaudio":%s}`, quality, audio)
-	default:
-		data = fmt.Appendf(data, `{"videoquality":-1,"videoquality2":%s,"enableaudio":%s}`, quality, audio)
+	if channel == "" || channel == "0" {
+		return c.startVideo(quality, "", audio)
 	}
-	return c.WriteCommand(data)
+	return c.startVideo("", quality, audio)
 }
 
 func (c *Client) quality(quality string) string {
@@ -211,9 +208,14 @@ func (c *Client) quality(quality string) string {
 	return quality
 }
 
-func (c *Client) startBoth(primary, secondary, audio string) error {
+func (c *Client) startVideo(primary, secondary, audio string) error {
 	data := binary.BigEndian.AppendUint32(nil, cmdVideoStart)
-	return c.WriteCommand(fmt.Appendf(data, `{"videoquality":%s,"videoquality2":%s,"enableaudio":%s}`, primary, secondary, audio))
+	if secondary == "" {
+		data = fmt.Appendf(data, `{"videoquality":%s,"enableaudio":%s}`, primary, audio)
+	} else {
+		data = fmt.Appendf(data, `{"videoquality":%s,"videoquality2":%s,"enableaudio":%s}`, cmp.Or(primary, "-1"), secondary, audio)
+	}
+	return c.WriteCommand(data)
 }
 
 func (c *Client) StopMedia() error {

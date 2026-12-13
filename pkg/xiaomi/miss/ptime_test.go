@@ -121,11 +121,8 @@ func TestPtimeOnBothLensOutputs(t *testing.T) {
 	var output [3][]*core.Packet
 	for i := range output {
 		lens := &c.lenses[i%2]
-		if lens.views == nil {
-			lens.views = make(map[*view]struct{})
-		}
 		v := &view{camera: c, index: i % 2, opus20: i < 2, running: true}
-		lens.views[v] = struct{}{}
+		lens.views = append(lens.views, v)
 		r, err := v.GetTrack(mic, mic.Codecs[0])
 		if err != nil {
 			t.Fatal(err)

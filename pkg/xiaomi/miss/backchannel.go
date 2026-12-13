@@ -1,6 +1,7 @@
 package miss
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -133,4 +134,119 @@ func (c *Client) speakerHandler(codec *core.Codec, write func(uint32, []byte)) c
 	}
 
 	return nil
+}
+
+// The two lenses share one speaker. The camera mutex protects its state,
+// but must never be held during a device write.
+type speaker struct {
+	owner *view
+	busy  bool
+	timer *time.Timer
+	last  time.Time
+}
+
+func (v *view) AddTrack(m *core.Media, _ *core.Codec, track *core.Receiver) error {
+	c := v.camera
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if v.err != nil {
+		return v.err
+	}
+	if track.Codec.Name != core.CodecOpus && track.Codec.Name != core.CodecPCMA {
+		return errors.New("xiaomi: unsupported speaker codec")
+	}
+	if len(v.Senders) != 0 {
+		if c.speaker.owner == v && v.Senders[0].HasParent() {
+			return errors.New("xiaomi: speaker busy")
+		}
+		v.Senders[0].Close()
+	}
+	s := core.NewSender(m, track.Codec)
+	s.Handler = c.client.speakerHandler(track.Codec, func(codec uint32, data []byte) { v.write(s, codec, data) })
+	v.Senders = []*core.Sender{s}
+	s.WithParent(track).Start()
+	return nil
+}
+
+// The connection can outlive a video subscription or a microphone.
+func (v *view) StopUnusedTracks() {
+	v.camera.mu.Lock()
+	defer v.camera.mu.Unlock()
+	v.managed = true
+	v.syncVideo()
+	if len(v.Senders) != 0 && !v.Senders[0].HasParent() {
+		v.Senders[0].Close()
+		v.Senders = nil
+		v.stopSpeaker()
+	}
+}
+
+func (v *view) write(s *core.Sender, codec uint32, b []byte) {
+	c := v.camera
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	sp := &c.speaker
+	live := func() bool { return c.err == nil && v.err == nil && s.HasParent() }
+	// Never queue another microphone behind a slow command or audio write.
+	if len(b) == 0 || sp.busy || (sp.owner != nil && sp.owner != v) || !live() {
+		return
+	}
+	sp.busy = true
+	if sp.owner == nil {
+		sp.owner = v
+		c.mu.Unlock()
+		err := c.client.StartSpeaker()
+		c.mu.Lock()
+		if err != nil {
+			sp.owner, sp.busy = nil, false
+			return
+		}
+		// Either the microphone or the view can leave during startup.
+		if !live() {
+			sp.busy = false
+			v.stopSpeaker()
+			return
+		}
+	}
+
+	c.mu.Unlock()
+	err := c.client.WriteAudio(codec, b)
+	c.mu.Lock()
+	sp.busy = false
+	if err == nil {
+		v.Send += len(b)
+	}
+	if err != nil || !live() {
+		v.stopSpeaker()
+		return
+	}
+	sp.last = time.Now()
+	if sp.timer == nil {
+		sp.timer = time.AfterFunc(time.Second, func() {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if sp.owner != nil && time.Since(sp.last) >= time.Second {
+				sp.owner.stopSpeaker()
+			}
+		})
+	} else {
+		sp.timer.Reset(time.Second)
+	}
+}
+
+// Called under mu. A pending write releases the speaker itself on return.
+func (v *view) stopSpeaker() {
+	c := v.camera
+	sp := &c.speaker
+	if c.err != nil || sp.owner != v || sp.busy {
+		return
+	}
+	if sp.timer != nil {
+		sp.timer.Stop()
+	}
+	sp.owner, sp.busy = nil, true
+	c.mu.Unlock()
+	_ = c.client.StopSpeaker()
+	c.mu.Lock()
+	sp.busy = false
 }
