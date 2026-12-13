@@ -17,18 +17,16 @@ func (p *Producer) AddTrack(media *core.Media, _ *core.Codec, track *core.Receiv
 	// TODO: check this!!!
 	time.Sleep(time.Second)
 
-	sender := p.client.speakerSender(media, track, func(codec uint32, data []byte) {
+	sender := core.NewSender(media, track.Codec)
+	p.client.startSender(sender, track, func(codec uint32, data []byte) {
 		p.Send += len(data)
 		_ = p.client.WriteAudio(codec, data)
 	})
-	sender.HandleRTP(track)
 	p.Senders = append(p.Senders, sender)
 	return nil
 }
 
-func (c *Client) speakerSender(media *core.Media, track *core.Receiver, write func(uint32, []byte)) *core.Sender {
-	sender := core.NewSender(media, track.Codec)
-
+func (c *Client) startSender(sender *core.Sender, track *core.Receiver, write func(uint32, []byte)) {
 	switch track.Codec.Name {
 	case core.CodecPCMA:
 		var buf []byte
@@ -78,7 +76,7 @@ func (c *Client) speakerSender(media *core.Media, track *core.Receiver, write fu
 		}
 	}
 
-	return sender
+	sender.WithParent(track).Start()
 }
 
 // The two lenses share one speaker. The camera mutex protects its state,
@@ -103,10 +101,9 @@ func (v *view) AddTrack(m *core.Media, _ *core.Codec, track *core.Receiver) erro
 		}
 		v.Senders[0].Close()
 	}
-	var s *core.Sender
-	s = c.client.speakerSender(m, track, func(codec uint32, data []byte) { v.write(s, codec, data) })
+	s := core.NewSender(m, track.Codec)
+	c.client.startSender(s, track, func(codec uint32, data []byte) { v.write(s, codec, data) })
 	v.Senders = []*core.Sender{s}
-	s.WithParent(track).Start()
 	return nil
 }
 
@@ -129,11 +126,8 @@ func (v *view) write(s *core.Sender, codec uint32, b []byte) {
 	defer c.mu.Unlock()
 	sp := &c.speaker
 	live := func() bool { return c.err == nil && v.err == nil && s.HasParent() }
-	if len(b) == 0 || !live() {
-		return
-	}
 	// Never queue another microphone behind a slow command or audio write.
-	if sp.busy || sp.owner != nil && sp.owner != v {
+	if len(b) == 0 || sp.busy || (sp.owner != nil && sp.owner != v) || !live() {
 		return
 	}
 	sp.busy = true
