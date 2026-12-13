@@ -82,18 +82,13 @@ func (v *view) Start() error {
 	}
 }
 
-// Senders reports presence only. HasParent checks the link upstream of the track.
-func subscribed(r *core.Receiver) bool {
-	return len(r.Senders()) != 0
-}
-
 // A stream can retain its video track for an audio-only consumer. Closing
 // the last sender removes the track from its feed, even if a new sender
 // attaches before StopUnusedTracks runs.
 func (v *view) syncVideo() {
 	// A stream may start with just an audio receiver and no cleanup call.
 	if !v.managed {
-		v.managed = slices.ContainsFunc(v.Receivers, subscribed)
+		v.managed = slices.ContainsFunc(v.Receivers, func(r *core.Receiver) bool { return len(r.Senders()) != 0 })
 	}
 	if v.feed != nil && v.managed && !v.video.HasParent() {
 		v.leaveVideo()
@@ -104,13 +99,13 @@ func (v *view) syncVideo() {
 
 	feed := v.video
 	if v.managed {
-		if !subscribed(v.video) {
+		if len(v.video.Senders()) == 0 {
 			return
 		}
 		feed = core.NewReceiver(nil, v.video.Codec)
 		v.video.WithParent(&feed.Node)
 		// The last sender may have closed just before the link was installed.
-		if !subscribed(v.video) {
+		if len(v.video.Senders()) == 0 {
 			v.video.Close()
 			return
 		}
@@ -176,7 +171,7 @@ func (v *view) stop(reason error) {
 	v.detach(reason)
 	// Close normally walks up to the source. Stop must also detach any
 	// remaining senders not already moved by streams on reconnect.
-	if v.video != nil && subscribed(v.video) {
+	if v.video != nil && len(v.video.Senders()) != 0 {
 		var rest core.Node
 		core.MoveNode(&rest, &v.video.Node)
 		rest.Close()
