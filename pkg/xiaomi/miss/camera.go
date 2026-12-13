@@ -1,6 +1,7 @@
 package miss
 
 import (
+	"cmp"
 	"errors"
 	"io"
 	"net/url"
@@ -52,10 +53,7 @@ func (d *Cameras) Dial(u *url.URL) (core.Producer, error) {
 		(tr != "" && tr != "tcp" && tr != "udp") || (ch != "" && ch != "0" && ch != "2") {
 		return Dial(u.String())
 	}
-	audio := q.Get("audio")
-	if audio == "" {
-		audio = "1"
-	}
+	audio := cmp.Or(q.Get("audio"), "1")
 	id := cameraID{u.User.String(), u.Host, q.Get("did"), q.Get("device_public"), audio}
 	i := 0
 	if ch == "2" {
@@ -110,7 +108,7 @@ func (d *Cameras) Dial(u *url.URL) (core.Producer, error) {
 		l.quality = quality
 		l.ready = make(chan struct{})
 	}
-	v := &view{Connection: c.client.connection(), camera: c, index: i, done: make(chan struct{})}
+	v := &view{camera: c, index: i, done: make(chan struct{})}
 	l.views = append(l.views, v)
 	ready := l.ready
 	other := &c.lenses[1-i]
@@ -121,40 +119,32 @@ func (d *Cameras) Dial(u *url.URL) (core.Producer, error) {
 	}
 	c.mu.Unlock()
 
-	var err error
 	if request {
-		err = c.start()
+		c.start(first)
 	}
 	c.open.Unlock()
-	if err != nil {
-		return nil, err
-	}
-	if first {
-		go c.read()
-	}
 	return v.probe(ready)
 }
 
-// The open lock serializes VideoStart commands, not media reads or probes.
-func (c *camera) start() error {
+// A busy reader can keep refreshing the deadline during a blocked VideoStart.
+func (c *camera) start(first bool) {
 	fail := func(err error) {
 		c.mu.Lock()
-		defer c.mu.Unlock()
 		c.retire(err, false)
+		c.mu.Unlock()
 	}
-	// Incoming video refreshes the transport deadline even when a control write is stuck.
-	deadline := time.AfterFunc(15*time.Second, func() {
+	timer := time.AfterFunc(15*time.Second, func() {
 		fail(errors.New("xiaomi: video start timed out"))
 	})
 	err := c.client.startVideo(c.lenses[0].quality, c.lenses[1].quality, c.id.audio)
 	if err != nil {
 		fail(err)
 	}
-	if !deadline.Stop() || err != nil {
+	if !timer.Stop() || err != nil {
 		<-c.done
-		return c.err
+	} else if first {
+		go c.read()
 	}
-	return nil
 }
 
 // Called under mu. Keep the retired slot occupied until Close has interrupted any pending write.

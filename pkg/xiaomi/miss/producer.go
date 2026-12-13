@@ -34,29 +34,17 @@ func dial(client *Client, query url.Values) (core.Producer, error) {
 		return nil, err
 	}
 
-	medias, err := probe(client, query.Get("audio") != "0")
+	conn, err := probe(client, query.Get("audio") != "0")
 	if err != nil {
 		_ = client.Close()
 		return nil, err
 	}
 
-	conn := client.connection()
-	conn.Medias = medias
 	conn.Transport = client
 	return &Producer{Connection: conn, client: client}, nil
 }
 
-func (c *Client) connection() core.Connection {
-	return core.Connection{
-		ID:         core.NewID(),
-		FormatName: "xiaomi/miss",
-		Protocol:   c.Protocol(),
-		RemoteAddr: c.RemoteAddr().String(),
-		UserAgent:  c.Version(),
-	}
-}
-
-func probe(client *Client, audio bool) ([]*core.Media, error) {
+func probe(client *Client, audio bool) (core.Connection, error) {
 	_ = client.SetDeadline(time.Now().Add(15 * time.Second))
 
 	var vcodec, acodec *core.Codec
@@ -69,7 +57,7 @@ func probe(client *Client, audio bool) ([]*core.Media, error) {
 			} else if acodec != nil {
 				err = fmt.Errorf("no video")
 			}
-			return nil, fmt.Errorf("xiaomi: probe: %w", err)
+			return core.Connection{}, fmt.Errorf("xiaomi: probe: %w", err)
 		}
 
 		switch pkt.CodecID {
@@ -90,10 +78,10 @@ func probe(client *Client, audio bool) ([]*core.Media, error) {
 
 	_ = client.SetDeadline(time.Time{})
 
-	return mediaTracks(vcodec, acodec), nil
+	return client.connection(vcodec, acodec), nil
 }
 
-func mediaTracks(vcodec, acodec *core.Codec) []*core.Media {
+func (c *Client) connection(vcodec, acodec *core.Codec) core.Connection {
 	medias := []*core.Media{
 		{
 			Kind:      core.KindVideo,
@@ -116,7 +104,14 @@ func mediaTracks(vcodec, acodec *core.Codec) []*core.Media {
 		})
 	}
 
-	return medias
+	return core.Connection{
+		ID:         core.NewID(),
+		FormatName: "xiaomi/miss",
+		Protocol:   c.Protocol(),
+		RemoteAddr: c.RemoteAddr().String(),
+		UserAgent:  c.Version(),
+		Medias:     medias,
+	}
 }
 
 const timestamp40ms = 48000 * 0.040

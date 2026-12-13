@@ -41,7 +41,7 @@ func (v *view) probe(ready <-chan struct{}) (core.Producer, error) {
 	if c.err != nil {
 		return nil, c.err
 	}
-	v.Medias = mediaTracks(c.lenses[v.index].codec, c.audio)
+	v.Connection = c.client.connection(c.lenses[v.index].codec, c.audio)
 	return v, nil
 }
 
