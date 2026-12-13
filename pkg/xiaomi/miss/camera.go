@@ -50,7 +50,7 @@ func (d *Cameras) Dial(u *url.URL) (core.Producer, error) {
 	if q.Get("model") != "xiaomi.camera.082ac1" || q.Get("vendor") != "cs2" ||
 		q.Get("subdid") != "" || q.Get("did") == "" ||
 		(tr != "" && tr != "tcp" && tr != "udp") || (ch != "" && ch != "0" && ch != "2") {
-		return Dial(u.String())
+		return dial(u.Host, q)
 	}
 	id := cameraID{u.User.String(), u.Host, q.Get("did"), q.Get("device_public"), cmp.Or(q.Get("audio"), "1")}
 	i := 0
@@ -77,7 +77,7 @@ func (d *Cameras) Dial(u *url.URL) (core.Producer, error) {
 
 	first := c.client == nil
 	if first {
-		c.client, c.err = NewClient(u.String())
+		c.client, c.err = newClient(u.Host, q)
 		if c.err != nil {
 			d.active.CompareAndDelete(id, c)
 			close(c.done)
@@ -93,7 +93,7 @@ func (d *Cameras) Dial(u *url.URL) (core.Producer, error) {
 		(l.quality != "" && l.quality != quality) {
 		c.mu.Unlock()
 		c.open.Unlock()
-		return Dial(u.String())
+		return dial(u.Host, q)
 	}
 	request := l.quality == "" || l.retry
 	l.retry = false

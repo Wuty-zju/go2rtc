@@ -18,21 +18,24 @@ type Producer struct {
 }
 
 func Dial(rawURL string) (core.Producer, error) {
-	client, err := NewClient(rawURL)
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	return dial(u.Host, u.Query())
+}
+
+func dial(host string, query url.Values) (core.Producer, error) {
+	client, err := newClient(host, query)
 	if err != nil {
 		return nil, err
 	}
 
-	u, _ := url.Parse(rawURL)
-	query := u.Query()
-
-	err = client.StartMedia(query.Get("channel"), query.Get("subtype"), query.Get("audio"))
-	if err != nil {
-		_ = client.Close()
-		return nil, err
+	audio := query.Get("audio")
+	var conn core.Connection
+	if err = client.StartMedia(query.Get("channel"), query.Get("subtype"), audio); err == nil {
+		conn, err = probe(client, audio != "0")
 	}
-
-	conn, err := probe(client, query.Get("audio") != "0")
 	if err != nil {
 		_ = client.Close()
 		return nil, err
@@ -46,8 +49,7 @@ func probe(client *Client, audio bool) (core.Connection, error) {
 	_ = client.SetDeadline(time.Now().Add(15 * time.Second))
 
 	var vcodec, acodec *core.Codec
-
-	for {
+	for vcodec == nil || audio && acodec == nil {
 		pkt, err := client.ReadPacket()
 		if err != nil {
 			if vcodec != nil {
@@ -67,10 +69,6 @@ func probe(client *Client, audio bool) (core.Connection, error) {
 			if acodec == nil {
 				acodec = pkt.audioCodec()
 			}
-		}
-
-		if vcodec != nil && (acodec != nil || !audio) {
-			break
 		}
 	}
 

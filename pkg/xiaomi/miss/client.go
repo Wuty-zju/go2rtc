@@ -43,22 +43,23 @@ func NewClient(rawURL string) (*Client, error) {
 		return nil, err
 	}
 
+	return newClient(u.Host, u.Query())
+}
+
+func newClient(host string, query url.Values) (*Client, error) {
 	// 1. Check if we can create shared key.
-	query := u.Query()
 	key, err := crypto.CalcSharedKey(query.Get("device_public"), query.Get("client_private"))
 	if err != nil {
 		return nil, err
 	}
 
-	model := query.Get("model")
-
 	// 2. Check if this vendor supported.
 	var conn Conn
 	switch s := query.Get("vendor"); s {
 	case "cs2":
-		conn, err = cs2.Dial(u.Host, query.Get("transport"))
+		conn, err = cs2.Dial(host, query.Get("transport"))
 	case "tutk":
-		conn, err = tutk.Dial(u.Host, query.Get("uid"), "Miss", "client")
+		conn, err = tutk.Dial(host, query.Get("uid"), "Miss", "client")
 	default:
 		err = fmt.Errorf("miss: unsupported vendor %s", s)
 	}
@@ -73,7 +74,7 @@ func NewClient(rawURL string) (*Client, error) {
 		return nil, err
 	}
 
-	return &Client{Conn: conn, key: key, model: model, subdid: query.Get("subdid")}, nil
+	return &Client{Conn: conn, key: key, model: query.Get("model"), subdid: query.Get("subdid")}, nil
 }
 
 type Client struct {
