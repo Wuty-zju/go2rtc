@@ -2,6 +2,7 @@ package miss
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -211,10 +212,7 @@ func (c *Client) startVideo(primary, secondary, audio string) error {
 	if secondary == "" {
 		data = fmt.Appendf(data, `{"videoquality":%s,"enableaudio":%s}`, primary, audio)
 	} else {
-		if primary == "" {
-			primary = "-1"
-		}
-		data = fmt.Appendf(data, `{"videoquality":%s,"videoquality2":%s,"enableaudio":%s}`, primary, secondary, audio)
+		data = fmt.Appendf(data, `{"videoquality":%s,"videoquality2":%s,"enableaudio":%s}`, cmp.Or(primary, "-1"), secondary, audio)
 	}
 	return c.WriteCommand(data)
 }

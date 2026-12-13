@@ -24,11 +24,9 @@ func Dial(rawURL string) (core.Producer, error) {
 	}
 
 	u, _ := url.Parse(rawURL)
-	return dial(client, u.Query())
-}
+	query := u.Query()
 
-func dial(client *Client, query url.Values) (core.Producer, error) {
-	err := client.StartMedia(query.Get("channel"), query.Get("subtype"), query.Get("audio"))
+	err = client.StartMedia(query.Get("channel"), query.Get("subtype"), query.Get("audio"))
 	if err != nil {
 		_ = client.Close()
 		return nil, err

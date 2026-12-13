@@ -3,7 +3,6 @@ package miss
 import (
 	"cmp"
 	"errors"
-	"io"
 	"net/url"
 	"slices"
 	"sync"
@@ -45,16 +44,16 @@ type lens struct {
 	recovered        bool // delivered a forward keyframe since the last expansion or rewind
 }
 
-// Dial is the entry for a freshly cloud-authorized MISS camera.
+// Dial shares only freshly cloud-authorized CS2 cameras.
 func (d *Cameras) Dial(u *url.URL) (core.Producer, error) {
 	q := u.Query()
 	ch, tr := q.Get("channel"), q.Get("transport")
-	if q.Get("model") != "xiaomi.camera.082ac1" || q.Get("subdid") != "" || q.Get("did") == "" ||
+	if q.Get("model") != "xiaomi.camera.082ac1" || q.Get("vendor") != "cs2" ||
+		q.Get("subdid") != "" || q.Get("did") == "" ||
 		(tr != "" && tr != "tcp" && tr != "udp") || (ch != "" && ch != "0" && ch != "2") {
 		return Dial(u.String())
 	}
-	audio := cmp.Or(q.Get("audio"), "1")
-	id := cameraID{u.User.String(), u.Host, q.Get("did"), q.Get("device_public"), audio}
+	id := cameraID{u.User.String(), u.Host, q.Get("did"), q.Get("device_public"), cmp.Or(q.Get("audio"), "1")}
 	i := 0
 	if ch == "2" {
 		i = 1
@@ -79,19 +78,14 @@ func (d *Cameras) Dial(u *url.URL) (core.Producer, error) {
 
 	first := c.client == nil
 	if first {
-		client, err := NewClient(u.String())
-		if err != nil || (client.Protocol() != "cs2+tcp" && client.Protocol() != "cs2+udp") {
+		c.client, c.err = NewClient(u.String())
+		if c.err != nil {
 			d.active.CompareAndDelete(id, c)
-			c.err = io.EOF
 			close(c.done)
 			c.mu.Unlock()
 			c.open.Unlock()
-			if err != nil {
-				return nil, err
-			}
-			return dial(client, q)
+			return nil, c.err
 		}
-		c.client = client
 	}
 	l := &c.lenses[i]
 	quality := c.client.quality(q.Get("subtype"))

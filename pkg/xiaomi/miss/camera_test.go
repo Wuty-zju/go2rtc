@@ -75,7 +75,7 @@ func TestSharedLensLifetime(t *testing.T) {
 		}
 		open := func(query string, lens uint32) (core.Producer, *core.Receiver) {
 			t.Helper()
-			u, err := url.Parse("xiaomi://user@camera?did=1&model=xiaomi.camera.082ac1&audio=0" + query)
+			u, err := url.Parse("xiaomi://user@camera?did=1&vendor=cs2&model=xiaomi.camera.082ac1&audio=0" + query)
 			if err != nil {
 				t.Fatal(err)
 			}
