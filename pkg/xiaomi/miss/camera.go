@@ -64,7 +64,10 @@ func (d *Cameras) Dial(u *url.URL) (core.Producer, error) {
 
 	var c *camera
 	for {
-		entry, _ := d.active.LoadOrStore(id, &camera{pool: d, id: id, done: make(chan struct{})})
+		entry, ok := d.active.Load(id)
+		if !ok {
+			entry, _ = d.active.LoadOrStore(id, &camera{pool: d, id: id, done: make(chan struct{})})
+		}
 		c = entry.(*camera)
 		c.open.Lock()
 		c.mu.Lock()
