@@ -2,12 +2,12 @@ package streams
 
 import (
 	"errors"
-	"slices"
 	"strings"
 	"weak"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
 	"github.com/AlexxIT/go2rtc/pkg/probe"
+	"github.com/AlexxIT/go2rtc/pkg/transcode"
 )
 
 func (s *Stream) AddConsumer(cons core.Consumer) (err error) {
@@ -42,9 +42,7 @@ func (s *Stream) addConsumer(cons core.Consumer, consMedias []*core.Media, regis
 	consN := s.pending.Add(1) - 1
 
 	// producers can be added or removed while we are matching medias
-	s.mu.Lock()
-	prods := slices.Clone(s.producers)
-	s.mu.Unlock()
+	prods := s.getProducers()
 
 	var prodErrors = make([]error, len(prods))
 	var prodMedias []*core.Media
@@ -58,7 +56,7 @@ func (s *Stream) addConsumer(cons core.Consumer, consMedias []*core.Media, regis
 	producers:
 		for prodN, prod := range prods {
 			// check for loop request, ex. `camera1: ffmpeg:camera1`
-			if info, ok := cons.(core.Info); ok && prod.url == info.GetSource() {
+			if info, ok := cons.(core.Info); ok && prod.source() == info.GetSource() {
 				log.Trace().Msgf("[streams] skip cons=%d prod=%d", consN, prodN)
 				continue
 			}
@@ -80,7 +78,9 @@ func (s *Stream) addConsumer(cons core.Consumer, consMedias []*core.Media, regis
 				prodMedias = append(prodMedias, prodMedia)
 
 				// Step 3. Match consumer/producer codecs list
-				prodCodec, consCodec := prodMedia.MatchMedia(consMedia)
+				// Either side may be the audio destination (backchannel).
+				// Keep the advertised codec pointers for GetTrack and AddTrack.
+				prodCodec, consCodec := transcode.MatchMedia(prodMedia, consMedia)
 				if prodCodec == nil {
 					continue
 				}

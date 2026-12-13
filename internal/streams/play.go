@@ -6,28 +6,14 @@ import (
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
+	"github.com/AlexxIT/go2rtc/pkg/transcode"
 )
 
 func (s *Stream) Play(urlOrProd any) error {
-	s.mu.Lock()
-	producers := slices.Clone(s.producers)
-	s.mu.Unlock()
-
-	// A producer may remove itself from the stream when stopped.
-	type target struct {
-		url  string
-		conn core.Producer
-	}
-	targets := make([]target, 0, len(producers))
-	for _, producer := range producers {
-		producer.mu.Lock()
-		dst := target{producer.url, producer.conn}
-		internal := producer.state == stateInternal
-		producer.mu.Unlock()
-		if internal && dst.conn != nil {
-			_ = dst.conn.Stop()
+	for _, producer := range s.getProducers() {
+		if conn := producer.internalConnection(); conn != nil {
+			_ = conn.Stop()
 		}
-		targets = append(targets, dst)
 	}
 
 	var source string
@@ -42,8 +28,8 @@ func (s *Stream) Play(urlOrProd any) error {
 		src = urlOrProd.(core.Producer)
 	}
 
-	for _, dst := range targets {
-		cons, ok := dst.conn.(core.Consumer)
+	for _, producer := range s.getProducers() {
+		cons, ok := producer.connection().(core.Consumer)
 		if !ok {
 			continue
 		}
@@ -70,9 +56,9 @@ func (s *Stream) Play(urlOrProd any) error {
 		return nil
 	}
 
-	for _, target := range targets {
+	for _, producer := range s.getProducers() {
 		// start new client
-		dst, err := GetProducer(target.url)
+		dst, err := GetProducer(producer.source())
 		if err != nil {
 			continue
 		}
@@ -176,7 +162,9 @@ func matchMedia(prod core.Producer, cons core.Consumer) *core.Receiver {
 				continue
 			}
 
-			prodCodec, consCodec := prodMedia.MatchMedia(consMedia)
+			// Temporary sources, such as TTS, follow the same negotiation
+			// rules as live audio. The destination may accept another format.
+			prodCodec, consCodec := transcode.MatchMedia(prodMedia, consMedia)
 			if prodCodec == nil {
 				continue
 			}
