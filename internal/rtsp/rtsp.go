@@ -53,7 +53,11 @@ func Init() {
 		return
 	}
 
+	streams.HandlePublisherFunc("rtsp", newPublisher)
+
 	_, Port, _ = net.SplitHostPort(address)
+
+	streams.RedirectFunc("rtsp", rtspLocation)
 
 	log.Info().Str("addr", address).Msg("[rtsp] listen")
 
@@ -79,19 +83,28 @@ func Init() {
 	}()
 }
 
-type Handler func(conn *rtsp.Conn) bool
-
-func HandleFunc(handler Handler) {
-	handlers = append(handlers, handler)
-}
-
 var Port string
 
 // internal
 
 var log zerolog.Logger
-var handlers []Handler
 var defaultMedias []*core.Media
+
+// rtspLocation expands a local stream name without redirecting regular RTSP URLs.
+func rtspLocation(source string) (string, error) {
+	name := source[5:]
+	if name == "" || strings.HasPrefix(name, "//") {
+		return "", nil
+	}
+
+	// Keep RTSP client options after the stream name.
+	name, options, _ := strings.Cut(name, "#")
+	location := "rtsp://127.0.0.1:" + Port + "/" + url.PathEscape(name)
+	if options != "" {
+		location += "#" + options
+	}
+	return location, nil
+}
 
 func rtspHandler(rawURL string) (core.Producer, error) {
 	rawURL, rawQuery, _ := strings.Cut(rawURL, "#")
@@ -279,10 +292,8 @@ func tcpHandler(conn *rtsp.Conn) {
 		return
 	}
 
-	for _, handler := range handlers {
-		if handler(conn) {
-			return
-		}
+	if offerPublisher(conn) {
+		return
 	}
 
 	if closer != nil {
