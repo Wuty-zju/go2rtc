@@ -1,7 +1,9 @@
 package ffmpeg
 
 import (
+	"errors"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/AlexxIT/go2rtc/internal/api"
@@ -9,7 +11,6 @@ import (
 	"github.com/AlexxIT/go2rtc/internal/ffmpeg/device"
 	"github.com/AlexxIT/go2rtc/internal/ffmpeg/hardware"
 	"github.com/AlexxIT/go2rtc/internal/ffmpeg/virtual"
-	"github.com/AlexxIT/go2rtc/internal/rtsp"
 	"github.com/AlexxIT/go2rtc/internal/streams"
 	"github.com/AlexxIT/go2rtc/pkg/core"
 	"github.com/AlexxIT/go2rtc/pkg/ffmpeg"
@@ -38,13 +39,7 @@ func Init() {
 	}
 	defaults["global"] += " -v " + cfg.Log.Level
 
-	streams.HandleFunc("ffmpeg", func(source string) (core.Producer, error) {
-		if _, err := Version(); err != nil {
-			return nil, err
-		}
-
-		return newProducer(source)
-	})
+	streams.HandleFunc("ffmpeg", newProducer)
 
 	api.HandleFunc("api/ffmpeg", apiFFmpeg)
 
@@ -151,6 +146,31 @@ var defaults = map[string]string{
 
 var log zerolog.Logger
 
+func newProducer(source string) (core.Producer, error) {
+	if _, err := Version(); err != nil {
+		return nil, err
+	}
+
+	args := parseArgs(source[7:])
+	if args == nil {
+		return nil, errors.New("ffmpeg: RTSP server is not available")
+	}
+
+	// Auto selection opens the actual FFmpeg producer once the output
+	// codec is known. Its rewritten URL selects the input transport.
+	if slices.Contains(args.Codecs, "auto") {
+		return NewProducer(source)
+	}
+
+	// FFmpeg opens URL and file inputs itself. Only a local stream using
+	// pipe input needs an attached consumer.
+	if args.stream == nil {
+		return streams.GetProducer("exec:" + args.String())
+	}
+
+	return openPipeInput(source, args)
+}
+
 // configTemplate - return template from config (defaults) if exist or return raw template
 func configTemplate(prefix, template string) string {
 	// 1. Check if we have "input/rtsp" template
@@ -242,7 +262,13 @@ func parseArgs(s string) *sourceArgs {
 			inputStream = stream
 			args.Input = inputTemplate("input", "pipe:0", query)
 		} else {
-			s = "rtsp://127.0.0.1:" + rtsp.Port + "/" + url.PathEscape(s)
+			// Resolve the local stream URL without depending on the RTSP server.
+			location, err := streams.Location("rtsp:" + s)
+			if err != nil || location == "" {
+				return nil
+			}
+			s = location
+
 			switch {
 			case args.Video > 0 && args.Audio == 0:
 				s += "?video"
@@ -390,4 +416,47 @@ func parseArgs(s string) *sourceArgs {
 	}
 
 	return &sourceArgs{Args: args, stream: inputStream, query: query}
+}
+
+// loopSources excludes dependencies that would lead back to the input stream.
+// Acyclic FFmpeg chains are valid. Compare stream pointers to handle aliases.
+func loopSources(stream *streams.Stream) (skip []string) {
+	for _, source := range stream.Sources() {
+		if dependsOn(ffmpegStream(source), stream, make(map[*streams.Stream]bool)) {
+			skip = append(skip, source)
+		}
+	}
+	return
+}
+
+func dependsOn(stream, target *streams.Stream, seen map[*streams.Stream]bool) bool {
+	if stream == nil || seen[stream] {
+		return false
+	}
+	if stream == target {
+		return true
+	}
+
+	seen[stream] = true
+	for _, source := range stream.Sources() {
+		if dependsOn(ffmpegStream(source), target, seen) {
+			return true
+		}
+	}
+	return false
+}
+
+// Only FFmpeg sources with named inputs create these dependencies.
+func ffmpegStream(source string) *streams.Stream {
+	name, ok := strings.CutPrefix(source, "ffmpeg:")
+	if !ok {
+		return nil
+	}
+
+	name, _, _ = strings.Cut(name, "#")
+	if strings.Contains(name, "://") {
+		return nil
+	}
+
+	return streams.Get(name)
 }

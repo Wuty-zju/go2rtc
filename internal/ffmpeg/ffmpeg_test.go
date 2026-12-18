@@ -1,13 +1,14 @@
 package ffmpeg
 
 import (
+	"errors"
 	"maps"
 	"net/url"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
-	"github.com/AlexxIT/go2rtc/internal/rtsp"
 	"github.com/AlexxIT/go2rtc/internal/streams"
 	"github.com/AlexxIT/go2rtc/pkg/ffmpeg"
 )
@@ -215,9 +216,7 @@ func TestParseArgsAudio(t *testing.T) {
 }
 
 func TestParseArgsStreamName(t *testing.T) {
-	oldPort := rtsp.Port
-	t.Cleanup(func() { rtsp.Port = oldPort })
-	rtsp.Port = "8554"
+	mockRTSPLocation(t)
 
 	// Home Assistant Nest creates names like "nest_enterprises%2Fproject%2Fdevices%2Fcamera"
 	for _, name := range []string{"test%2Fcamera", "test/camera"} {
@@ -235,6 +234,12 @@ func TestParseArgsStreamName(t *testing.T) {
 		u, err := url.Parse(strings.Fields(args.Input[i:])[0])
 		if err != nil {
 			t.Fatal(err)
+		}
+		if got, want := u.Host, "127.0.0.1:18554"; got != want {
+			t.Fatalf("host = %q, want %q", got, want)
+		}
+		if got, want := u.Query().Get("source"), "ffmpeg:"+name+"#audio=opus#input=rtsp"; got != want {
+			t.Fatalf("source = %q, want %q", got, want)
 		}
 		if got, want := u.Path, "/"+name; got != want {
 			t.Fatalf("path = %q, want %q", got, want)
@@ -536,6 +541,9 @@ func TestParseArgsOutput(t *testing.T) {
 }
 
 func TestParseArgsNUT(t *testing.T) {
+	mockFFmpegVersion(t)
+	mockRTSPLocation(t)
+
 	const name = "test-nut-pipe-camera"
 	stream, err := streams.New(name)
 	if err != nil {
@@ -612,6 +620,9 @@ func TestParseArgsNUT(t *testing.T) {
 }
 
 func TestProducerAutoInput(t *testing.T) {
+	mockFFmpegVersion(t)
+	mockRTSPLocation(t)
+
 	const name = "test-nut-auto-camera"
 	stream, err := streams.New(name)
 	if err != nil {
@@ -643,4 +654,97 @@ func TestProducerAutoInput(t *testing.T) {
 			t.Fatalf("%s: NUT input = %v, want %v", p.newURL(), got, want)
 		}
 	}
+}
+
+func TestLoopSources(t *testing.T) {
+	streams.HandleFunc("ffmpeg", newProducer)
+
+	for _, tt := range []struct {
+		name    string
+		sources []string
+	}{
+		{"loop-base", nil},
+		{"loop-middle", []string{"ffmpeg:loop-base#audio=pcma"}},
+		{"loop-end", []string{"ffmpeg:loop-middle#audio=pcmu"}},
+		{"loop-a", []string{"ffmpeg:loop-b"}},
+		{"loop-b", []string{
+			"ffmpeg:loop-c",
+			"ffmpeg:loop-middle",
+			"ffmpeg:loop-b",
+			"ffmpeg:loop-alias",
+			"ffmpeg:rtsp://camera/stream",
+		}},
+		{"loop-c", []string{"ffmpeg:loop-a"}},
+	} {
+		if _, err := streams.New(tt.name, tt.sources...); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { streams.Delete(tt.name) })
+	}
+	if _, err := streams.Patch("loop-alias", "loop-b"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { streams.Delete("loop-alias") })
+
+	if got := loopSources(streams.Get("loop-end")); len(got) != 0 {
+		t.Fatalf("acyclic chain excluded: %v", got)
+	}
+	want := []string{"ffmpeg:loop-c", "ffmpeg:loop-b", "ffmpeg:loop-alias"}
+	if got := loopSources(streams.Get("loop-b")); !slices.Equal(got, want) {
+		t.Fatalf("loop sources = %v, want %v", got, want)
+	}
+}
+
+func TestParseArgsRTSPUnavailable(t *testing.T) {
+	mockFFmpegVersion(t)
+
+	const name = "test-rtsp-unavailable"
+	if _, err := streams.New(name); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { streams.Delete(name) })
+
+	// Without a local RTSP server, pipe and remote URL inputs still work.
+	if parseArgs(name) == nil || parseArgs("rtsp://example.com/stream") == nil {
+		t.Fatal("unexpected input error")
+	}
+
+	source := name + "#input=rtsp"
+	if _, err := newProducer("ffmpeg:" + source); err == nil {
+		t.Fatal("expected an error without a local RTSP server")
+	}
+
+	streams.RedirectFunc("rtsp", func(string) (string, error) {
+		return "", errors.New("test redirect error")
+	})
+	t.Cleanup(resetRTSPLocation)
+
+	if _, err := newProducer("ffmpeg:" + source); err == nil {
+		t.Fatal("expected a redirect error")
+	}
+}
+
+func mockRTSPLocation(t *testing.T) {
+	t.Helper()
+
+	streams.RedirectFunc("rtsp", func(source string) (string, error) {
+		if strings.HasPrefix(source, "rtsp://") {
+			return "", nil
+		}
+		return "rtsp://127.0.0.1:18554/" + url.PathEscape(source[5:]), nil
+	})
+	t.Cleanup(resetRTSPLocation)
+}
+
+func resetRTSPLocation() {
+	streams.RedirectFunc("rtsp", func(string) (string, error) { return "", nil })
+}
+
+// These tests exercise source selection without requiring an FFmpeg binary.
+func mockFFmpegVersion(t *testing.T) {
+	t.Helper()
+
+	oldFF, oldErr := verFF, verErr
+	verFF, verErr = "test", nil
+	t.Cleanup(func() { verFF, verErr = oldFF, oldErr })
 }

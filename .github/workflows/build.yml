@@ -87,15 +87,15 @@ jobs:
           "$RUNNER_TEMP/go2rtc" -version
           go test -race ./pkg/xiaomi/... ./internal/xiaomi ./pkg/opus ./internal/mjpeg
           go test -race ./pkg/core ./internal/streams -count=1
-          go test -race ./pkg/rtsp ./internal/rtsp ./pkg/h264 ./pkg/h265 ./pkg/magic -timeout 120s
-          go vet -copylocks=false ./pkg/xiaomi/... ./internal/xiaomi ./internal/streams ./pkg/rtsp ./pkg/magic
+          go test -race ./pkg/rtsp ./internal/rtsp ./pkg/h264 ./pkg/h265 ./pkg/format ./pkg/keyframe -timeout 120s
+          go vet -copylocks=false ./pkg/xiaomi/... ./internal/xiaomi ./internal/streams ./pkg/rtsp ./pkg/format ./pkg/keyframe
           git diff --exit-code
       - name: Compare test-inclusive vet failures with the exact upstream baseline
         env:
           BASELINE_SHA: ${{ needs.plan.outputs.baseline_sha }}
         shell: bash
         run: |
-          packages=(./pkg/xiaomi/... ./internal/xiaomi ./internal/streams ./pkg/rtsp ./pkg/magic)
+          packages=(./pkg/xiaomi/... ./internal/xiaomi ./internal/streams ./pkg/rtsp ./pkg/format ./pkg/keyframe)
           if ! go vet "${packages[@]}" > "$RUNNER_TEMP/actual-vet.txt" 2>&1; then
             git worktree add --detach "$RUNNER_TEMP/vet-baseline" "$BASELINE_SHA"
             baseline_failed=false
@@ -188,7 +188,7 @@ jobs:
           PLATFORM: ${{ matrix.target.platform }}
         shell: bash
         run: |
-          output=$(timeout 45s docker run --rm --network none --platform "$PLATFORM" --entrypoint /usr/local/bin/go2rtc go2rtc-ci:test -version)
+          output=$(timeout 45s docker run --rm --network none --platform "$PLATFORM" --entrypoint /usr/local/bin/go2rtc go2rtc-ci:test -version 2>&1)
           printf '%s\n' "$output" | tee "$RUNNER_TEMP/version.txt"
           [[ "$output" == *"${SOURCE_SHA:0:7}"* && "$output" != *'.dirty'* ]]
           if [[ -n "$VERSION" ]]; then [[ "$output" == *"version $VERSION ("* ]]; fi
@@ -264,7 +264,7 @@ jobs:
         run: |
           image="ghcr.io/wuty-zju/go2rtc@$DIGEST"
           docker pull --platform "$PLATFORM" "$image"
-          docker run --rm --network none --platform "$PLATFORM" --entrypoint /usr/local/bin/go2rtc "$image" -version > "$RUNNER_TEMP/published-version.txt"
+          docker run --rm --network none --platform "$PLATFORM" --entrypoint /usr/local/bin/go2rtc "$image" -version > "$RUNNER_TEMP/published-version.txt" 2>&1
           cmp "$RUNNER_TEMP/version.txt" "$RUNNER_TEMP/published-version.txt"
           container=$(docker create --platform "$PLATFORM" "$image")
           docker cp "$container:/usr/local/bin/go2rtc" "$RUNNER_TEMP/published-go2rtc"
