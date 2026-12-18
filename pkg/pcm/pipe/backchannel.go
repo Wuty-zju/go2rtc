@@ -11,24 +11,24 @@ import (
 	"github.com/AlexxIT/go2rtc/pkg/transcode"
 )
 
-// PipeWriter is an open writable destination. Close interrupts
-// writes and requests shutdown; Wait joins the destination. Both methods
-// must support concurrent and repeated calls.
-type PipeWriter interface {
-	io.WriteCloser
-	Wait() error
-}
-
+// Backchannel writes one negotiated audio track to a transport and closes
+// the writer on failure or Stop. The caller manages any external process.
 type Backchannel struct {
 	core.Connection
 
-	Writer PipeWriter
+	// Writer may be assigned after format validation, but before AddTrack.
+	Writer io.WriteCloser
+
+	// Header is optional for raw PCM and describes the negotiated output codec.
 	Header func(*core.Codec) []byte
 
-	sent atomic.Int64
+	sent   atomic.Int64
+	waiter core.Waiter
 }
 
-func NewBackchannel(wr PipeWriter, audio string) (*Backchannel, error) {
+// NewBackchannel prepares a raw audio sink. No data is written until a track
+// has been negotiated; wr may be nil during preparation.
+func NewBackchannel(wr io.WriteCloser, audio string) (*Backchannel, error) {
 	var codec *core.Codec
 	if audio == "" {
 		codec = &core.Codec{Name: core.CodecPCML, ClockRate: 16000}
@@ -42,12 +42,10 @@ func NewBackchannel(wr PipeWriter, audio string) (*Backchannel, error) {
 			FormatName: "pcm",
 			Protocol:   "pipe",
 			Medias: []*core.Media{{
-				Kind:      core.KindAudio,
-				Direction: core.DirectionSendonly,
-				Codecs:    []*core.Codec{codec},
-
-				// Only concrete formats supported by the PCM converter.
-				AllowTranscode: transcode.CanTranscode(codec, codec),
+				Kind:           core.KindAudio,
+				Direction:      core.DirectionSendonly,
+				Codecs:         []*core.Codec{codec},
+				AllowTranscode: true,
 			}},
 		},
 		Writer: wr,
@@ -67,24 +65,21 @@ func (p *Backchannel) AddTrack(media *core.Media, codec *core.Codec, track *core
 		n, err := p.Writer.Write(packet.Payload)
 		p.sent.Add(int64(n))
 		if err != nil {
+			// Notify the transport owner of a failed write by closing the writer.
 			_ = p.Writer.Close()
+			p.waiter.Done(err)
 		}
 	}
 
-	// Copy-only consumers use the original track format because
-	// the negotiated codec may contain wildcard parameters.
+	// Keep the input format for copy-only and automatic passthrough.
 	dst := track.Codec
 
-	if media.AllowTranscode {
-		dst = codec
-
-		// Codec negotiation has already checked conversion support.
-		// Avoid converting identical formats.
-		if !transcode.SameFormat(dst, track.Codec) {
-			handler = transcode.Handler(dst, track.Codec, handler)
-			if handler == nil {
-				return fmt.Errorf("%s: unsupported audio transcoding", p.FormatName)
-			}
+	// Resolve the output format only when transcoding is required.
+	if media.AllowTranscode && !transcode.CanCopy(codec, dst) {
+		dst = transcode.OutputCodec(codec, track.Codec)
+		handler = transcode.Handler(dst, track.Codec, handler)
+		if handler == nil {
+			return fmt.Errorf("%s: unsupported audio transcoding", p.FormatName)
 		}
 	}
 
@@ -99,7 +94,9 @@ func (p *Backchannel) AddTrack(media *core.Media, codec *core.Codec, track *core
 		n, err := p.Writer.Write(b)
 		p.sent.Add(int64(n))
 		if err != nil {
-			return errors.Join(err, p.Writer.Close(), p.Writer.Wait())
+			err = errors.Join(err, p.Writer.Close())
+			p.waiter.Done(err)
+			return err
 		}
 	}
 
@@ -110,9 +107,9 @@ func (p *Backchannel) AddTrack(media *core.Media, codec *core.Codec, track *core
 	return nil
 }
 
-func (p *Backchannel) Start() error {
-	// The transport is already open. Keep tracks for streams.reconnect.
-	return errors.Join(p.Writer.Wait(), p.Writer.Close())
+// Wait blocks until a write fails or Stop is called.
+func (p *Backchannel) Wait() error {
+	return p.waiter.Wait()
 }
 
 func (p *Backchannel) Stop() error {
@@ -121,7 +118,8 @@ func (p *Backchannel) Stop() error {
 	for _, sender := range p.Senders {
 		sender.Wait()
 	}
-	return errors.Join(err, p.Writer.Wait())
+	p.waiter.Done(nil)
+	return err
 }
 
 func (p *Backchannel) MarshalJSON() ([]byte, error) {
