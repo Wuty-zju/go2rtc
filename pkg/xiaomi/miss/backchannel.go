@@ -143,6 +143,9 @@ type speaker struct {
 	busy  bool
 	timer *time.Timer
 	last  time.Time
+
+	due time.Time
+	ts  uint32
 }
 
 func (v *view) AddTrack(m *core.Media, _ *core.Codec, track *core.Receiver) error {
@@ -162,9 +165,19 @@ func (v *view) AddTrack(m *core.Media, _ *core.Codec, track *core.Receiver) erro
 		v.Senders[0].Close()
 	}
 	s := core.NewSender(m, track.Codec)
-	s.Handler = c.client.speakerHandler(track.Codec, func(codec uint32, data []byte) { v.write(s, codec, data) })
+	if c.client.model == "xiaomi.camera.082ac1" && track.Codec.Name == core.CodecOpus {
+		s.Handler = func(pkt *core.Packet) { v.write(s, codecOPUS, pkt.Payload, pkt) }
+	} else {
+		s.Handler = c.client.speakerHandler(track.Codec, func(codec uint32, data []byte) { v.write(s, codec, data, nil) })
+	}
+	previous := v.Senders
 	v.Senders = []*core.Sender{s}
-	s.WithParent(track).Start()
+	s.WithParent(track)
+	// Release a detached Opus sender even if it is still waiting for its first write.
+	if len(previous) != 0 && previous[0].Codec.Name == core.CodecOpus {
+		v.stopSpeaker()
+	}
+	s.Start()
 	return nil
 }
 
@@ -181,7 +194,23 @@ func (v *view) StopUnusedTracks() {
 	}
 }
 
-func (v *view) write(s *core.Sender, codec uint32, b []byte) {
+// Anchor Opus to its 48 kHz RTP clock. After a late packet, catch up at
+// most twice as fast without shifting the deadline for subsequent packets.
+func (sp *speaker) deadline(ts uint32) time.Time {
+	step := time.Duration(ts-sp.ts) * time.Second / 48000
+	sp.ts = ts
+	sp.due = sp.due.Add(step)
+	// Rebase on a pause or clock jump, but keep the old schedule after a slow write.
+	const gap = 60 * time.Millisecond
+	if sp.owner == nil || step > 2*gap || time.Since(sp.last) > gap || time.Until(sp.due) > gap {
+		sp.due = time.Now().Add(20 * time.Millisecond)
+	} else if earliest := sp.last.Add(step / 2); earliest.After(sp.due) {
+		return earliest
+	}
+	return sp.due
+}
+
+func (v *view) write(s *core.Sender, codec uint32, b []byte, pkt *core.Packet) {
 	c := v.camera
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -191,24 +220,36 @@ func (v *view) write(s *core.Sender, codec uint32, b []byte) {
 	if len(b) == 0 || sp.busy || (sp.owner != nil && sp.owner != v) || !live() {
 		return
 	}
-	sp.busy = true
+	var due time.Time
+	if pkt != nil && pkt.Version == 2 {
+		due = sp.deadline(pkt.Timestamp)
+	}
 	if sp.owner == nil {
-		sp.owner = v
+		sp.owner, sp.busy = v, true
 		c.mu.Unlock()
 		err := c.client.StartSpeaker()
 		c.mu.Lock()
+		sp.busy = false
 		if err != nil {
-			sp.owner, sp.busy = nil, false
-			return
-		}
-		// Either the microphone or the view can leave during startup.
-		if !live() {
-			sp.busy = false
-			v.stopSpeaker()
+			sp.owner = nil
 			return
 		}
 	}
-
+	if wait := time.Until(due); wait > 0 && live() {
+		// A pending packet counts as activity while the camera lock is free.
+		sp.last = due
+		c.mu.Unlock()
+		time.Sleep(wait)
+		c.mu.Lock()
+		if sp.owner != v || len(v.Senders) == 0 || v.Senders[0] != s {
+			return
+		}
+	}
+	if !live() {
+		v.stopSpeaker()
+		return
+	}
+	sp.busy = true
 	c.mu.Unlock()
 	err := c.client.WriteAudio(codec, b)
 	c.mu.Lock()

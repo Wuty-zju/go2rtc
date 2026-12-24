@@ -7,6 +7,7 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
@@ -306,4 +307,31 @@ func TestPairedViewsShareSpeaker(t *testing.T) {
 	if wire.starts != 2 || wire.stops != 1 || len(wire.packets) != 2 {
 		t.Fatal("remaining view did not reacquire the released speaker")
 	}
+}
+
+func TestViewOpusPacing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		wire := &speakerWire{closed: make(chan struct{})}
+		client := &Client{Conn: wire, key: make([]byte, 32), model: "xiaomi.camera.082ac1"}
+		c := &camera{client: client, pool: new(Cameras), done: make(chan struct{})}
+		v := &view{camera: c, done: make(chan struct{})}
+		c.lenses[0].views = []*view{v}
+		defer v.Stop()
+		codec := &core.Codec{Name: core.CodecOpus, ClockRate: 48000}
+		mic := core.NewReceiver(nil, codec)
+		if err := v.AddTrack(nil, codec, mic); err != nil {
+			t.Fatal(err)
+		}
+		// Back-to-back input must retain both 20 and 40 ms RTP intervals.
+		start := time.Now()
+		for i, ts := range []uint32{0, 960, 2880} {
+			p := &core.Packet{Payload: []byte{1}}
+			p.Version, p.Timestamp = 2, ts
+			v.Senders[0].Handler(p)
+			want := time.Duration(20+ts/48) * time.Millisecond
+			if got := time.Since(start); got != want || len(wire.packets) != i+1 {
+				t.Fatalf("packet %d at %v, want %v", i, got, want)
+			}
+		}
+	})
 }
