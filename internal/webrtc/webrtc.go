@@ -227,6 +227,9 @@ func asyncHandler(tr *ws.Transport, msg *ws.Message) (err error) {
 
 	// 3. Exchange SDP without waiting all candidates
 	answer, err := conn.GetAnswer()
+	if err == nil && mode == core.ModePassiveConsumer {
+		answer = speakerAnswer(answer, conn.Receivers)
+	}
 	log.Trace().Msgf("[webrtc] answer\n%s", answer)
 
 	if err != nil {

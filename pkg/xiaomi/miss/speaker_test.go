@@ -335,3 +335,26 @@ func TestViewOpusPacing(t *testing.T) {
 		}
 	})
 }
+
+func TestSpeakerOpus(t *testing.T) {
+	var d Cameras
+	c := &camera{client: &Client{model: "xiaomi.camera.082ac1"}}
+	d.active.Store(cameraID{}, c)
+	v := &view{camera: c}
+	c.lenses[1].views = []*view{v}
+	r := core.NewReceiver(nil, &core.Codec{Name: core.CodecOpus})
+	if err := v.AddTrack(nil, nil, r); err != nil {
+		t.Fatal(err)
+	}
+	defer v.Senders[0].Close()
+	if fmtp, ptime := d.SpeakerOpus(r); fmtp == "" || ptime != "40" {
+		t.Fatal(fmtp, ptime)
+	}
+	if fmtp, _ := d.SpeakerOpus(core.NewReceiver(nil, r.Codec)); fmtp != "" {
+		t.Fatal("another microphone")
+	}
+	r.Close()
+	if fmtp, _ := d.SpeakerOpus(r); fmtp != "" {
+		t.Fatal("closed microphone")
+	}
+}
