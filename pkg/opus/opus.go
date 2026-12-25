@@ -106,8 +106,8 @@ func JoinFrames(b1, b2 []byte) []byte {
 	b := make([]byte, 1, 3+size1+size2)
 	b[0] = b1[0] | 0b10
 	if size1 >= 252 {
-		b0 := 252 + byte(size1)&0b11
-		b = append(b, b0, byte(size1/4)-b0)
+		b0 := 252 + size1&0b11
+		b = append(b, byte(b0), byte((size1-b0)/4))
 	} else {
 		b = append(b, byte(size1))
 	}
