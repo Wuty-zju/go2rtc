@@ -30,6 +30,7 @@ func Init() {
 
 	log = app.GetLogger("xiaomi")
 
+	var cameras miss.Cameras
 	streams.HandleFunc("xiaomi", func(rawURL string) (core.Producer, error) {
 		u, err := url.Parse(rawURL)
 		if err != nil {
@@ -63,13 +64,6 @@ func Init() {
 }
 
 var log zerolog.Logger
-
-var cameras miss.Cameras
-
-// SpeakerOpus returns the receiver preferences of the actual speaker, not the URL.
-func SpeakerOpus(track *core.Receiver) (fmtp, ptime string) {
-	return cameras.SpeakerOpus(track)
-}
 
 var tokens map[string]string
 var clouds map[string]*xiaomi.Cloud

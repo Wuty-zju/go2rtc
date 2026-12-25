@@ -136,29 +136,6 @@ func (c *Client) speakerHandler(codec *core.Codec, write func(uint32, []byte)) c
 	return nil
 }
 
-// SpeakerOpus looks up a matched microphone during signaling. A camera
-// still dialing must not hold up the negotiation of another connection.
-func (d *Cameras) SpeakerOpus(track *core.Receiver) (fmtp, ptime string) {
-	d.active.Range(func(_, value any) bool {
-		c := value.(*camera)
-		if !c.mu.TryLock() {
-			return true
-		}
-		defer c.mu.Unlock()
-		for i := range c.lenses {
-			for _, v := range c.lenses[i].views {
-				if c.client.model == "xiaomi.camera.082ac1" && slices.Contains(v.Connection.GetSenderSources(), &track.Node) {
-					fmtp = "maxplaybackrate=16000;maxaveragebitrate=16000;stereo=0;cbr=0"
-					ptime = "40"
-					return false
-				}
-			}
-		}
-		return true
-	})
-	return
-}
-
 // The two lenses share one speaker. The camera mutex protects its state,
 // but must never be held during a device write.
 type speaker struct {
@@ -189,6 +166,7 @@ func (v *view) AddTrack(m *core.Media, _ *core.Codec, track *core.Receiver) erro
 	}
 	s := core.NewSender(m, track.Codec)
 	if c.client.model == "xiaomi.camera.082ac1" && track.Codec.Name == core.CodecOpus {
+		opus.Prefer(s, "maxplaybackrate=16000;maxaveragebitrate=16000;stereo=0;cbr=0", "40")
 		s.Handler = func(pkt *core.Packet) { v.write(s, codecOPUS, pkt.Payload, pkt) }
 	} else {
 		s.Handler = c.client.speakerHandler(track.Codec, func(codec uint32, data []byte) { v.write(s, codec, data, nil) })

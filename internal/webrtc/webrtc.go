@@ -213,10 +213,11 @@ func asyncHandler(tr *ws.Transport, msg *ws.Message) (err error) {
 		return err
 	}
 
+	var speaker speakerOffer
 	switch mode {
 	case core.ModePassiveConsumer:
 		// 2. AddConsumer, so we get new tracks
-		if err = stream.AddConsumer(conn); err != nil {
+		if err = speaker.match(stream, conn); err != nil {
 			log.Debug().Err(err).Msg("[webrtc] add consumer")
 			_ = conn.Close()
 			return err
@@ -227,8 +228,8 @@ func asyncHandler(tr *ws.Transport, msg *ws.Message) (err error) {
 
 	// 3. Exchange SDP without waiting all candidates
 	answer, err := conn.GetAnswer()
-	if err == nil && mode == core.ModePassiveConsumer {
-		answer = speakerAnswer(answer, conn.Receivers)
+	if err == nil && speaker.fmtp != "" {
+		answer = speaker.answer(answer)
 	}
 	log.Trace().Msgf("[webrtc] answer\n%s", answer)
 
