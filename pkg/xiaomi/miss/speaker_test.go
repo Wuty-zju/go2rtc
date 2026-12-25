@@ -310,6 +310,32 @@ func TestPairedViewsShareSpeaker(t *testing.T) {
 	}
 }
 
+func TestOpusLatePacket(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, tc := range []struct {
+			toc        byte
+			ticks      uint32
+			idle, wait time.Duration
+		}{
+			{0x50, 1920, 67, 0},   // continuous 40 ms frame arrived late
+			{0x50, 1920, 100, 20}, // pause
+			{0x50, 3840, 67, 20},  // clock gap
+			{0x78, 960, 67, 20},   // 20 ms
+			{0x78, 1920, 67, 20},  // missing 20 ms packet
+			{0x79, 1920, 67, 20},  // two 20 ms frames
+		} {
+			start := time.Now()
+			sp := speaker{owner: &view{}, last: start, due: start}
+			time.Sleep(tc.idle * time.Millisecond)
+			p := &core.Packet{Payload: []byte{tc.toc}}
+			p.Timestamp = tc.ticks
+			if wait := max(time.Until(sp.deadline(p)), 0); wait != tc.wait*time.Millisecond {
+				t.Errorf("TOC %#x, step %d, idle %d ms: wait %v", tc.toc, tc.ticks, tc.idle, wait)
+			}
+		}
+	})
+}
+
 func TestViewOpusPacing(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		wire := &speakerWire{closed: make(chan struct{})}

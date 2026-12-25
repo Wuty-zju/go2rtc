@@ -197,13 +197,21 @@ func (v *view) StopUnusedTracks() {
 
 // Anchor Opus to its 48 kHz RTP clock. After a late packet, catch up at
 // most twice as fast without shifting the deadline for subsequent packets.
-func (sp *speaker) deadline(ts uint32) time.Time {
-	step := time.Duration(ts-sp.ts) * time.Second / 48000
-	sp.ts = ts
+func (sp *speaker) deadline(pkt *core.Packet) time.Time {
+	step := time.Duration(pkt.Timestamp-sp.ts) * time.Second / 48000
+	sp.ts = pkt.Timestamp
 	sp.due = sp.due.Add(step)
-	// Rebase on a pause or clock jump, but keep the old schedule after a slow write.
+
 	const gap = 60 * time.Millisecond
-	if sp.owner == nil || step > 2*gap || time.Since(sp.last) > gap || time.Until(sp.due) > gap {
+	idle := time.Since(sp.last)
+	paused := idle > gap
+	// Allow a single 40 ms frame to arrive up to one frame late. A missing
+	// 20 ms packet has the same RTP step, so check the frame as well.
+	if paused && step == 40*time.Millisecond && idle <= 2*step {
+		h := opus.UnmarshalHeader(pkt.Payload)
+		paused = h.Frames != 1 || h.FrameSize != step
+	}
+	if sp.owner == nil || step > 2*gap || paused || time.Until(sp.due) > gap {
 		sp.due = time.Now().Add(20 * time.Millisecond)
 	} else if earliest := sp.last.Add(step / 2); earliest.After(sp.due) {
 		return earliest
@@ -223,7 +231,7 @@ func (v *view) write(s *core.Sender, codec uint32, b []byte, pkt *core.Packet) {
 	}
 	var due time.Time
 	if pkt != nil && pkt.Version == 2 {
-		due = sp.deadline(pkt.Timestamp)
+		due = sp.deadline(pkt)
 	}
 	if sp.owner == nil {
 		sp.owner, sp.busy = v, true
