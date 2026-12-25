@@ -82,6 +82,8 @@ type Client struct {
 	key    []byte
 	model  string
 	subdid string // camera DID behind a hub (mxiang.camera.mwc10)
+
+	speakerSeq uint32
 }
 
 const (
@@ -302,6 +304,10 @@ func (c *Client) WriteAudio(codecID uint32, payload []byte) error {
 	header := make([]byte, hdrSize)
 	binary.LittleEndian.PutUint32(header, n)
 	binary.LittleEndian.PutUint32(header[4:], codecID)
+	if c.model == "xiaomi.camera.082ac1" && codecID == codecOPUS {
+		binary.LittleEndian.PutUint32(header[8:], c.speakerSeq)
+		c.speakerSeq++
+	}
 	binary.LittleEndian.PutUint64(header[16:], uint64(time.Now().UnixMilli())) // not really necessary
 	return c.Conn.WritePacket(header, payload)
 }
