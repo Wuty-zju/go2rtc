@@ -45,7 +45,7 @@ func Init() {
 			}
 		}
 
-		log.Debug().Msgf("xiaomi: dial %s", rawURL)
+		log.Debug().Str("host", u.Host).Msg("xiaomi: dial")
 
 		if signedCS2 {
 			return cameras.Dial(u)
@@ -261,11 +261,11 @@ func apiDeviceList(w http.ResponseWriter, r *http.Request) {
 			List []*Device `json:"list"`
 		}
 
-		log.Trace().Str("user", user).Msgf("[xiaomi] devices list: %s", res)
-
 		if err = json.Unmarshal(res, &v); err != nil {
 			return err
 		}
+
+		log.Trace().Int("count", len(v.List)).Msg("[xiaomi] devices")
 
 		var items []*api.Source
 
