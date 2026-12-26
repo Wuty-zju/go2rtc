@@ -63,12 +63,7 @@ func repackToHAP60(handler core.HandlerFunc) core.HandlerFunc {
 		framesData = append(framesData, pkt.Payload[1:]...)
 
 		if framesCount++; framesCount < 3 {
-			if frameSize := len(pkt.Payload) - 1; frameSize >= 252 {
-				b0 := 252 + byte(frameSize)&0b11
-				framesSize = append(framesSize, b0, byte(frameSize/4)-b0)
-			} else {
-				framesSize = append(framesSize, byte(frameSize))
-			}
+			framesSize = appendFrameSize(framesSize, len(pkt.Payload)-1)
 			return
 		}
 

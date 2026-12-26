@@ -105,14 +105,18 @@ func JoinFrames(b1, b2 []byte) []byte {
 
 	b := make([]byte, 1, 3+size1+size2)
 	b[0] = b1[0] | 0b10
-	if size1 >= 252 {
-		b0 := 252 + byte(size1)&0b11
-		b = append(b, b0, byte(size1/4)-b0)
-	} else {
-		b = append(b, byte(size1))
-	}
+	b = appendFrameSize(b, size1)
 
 	b = append(b, b1[1:]...)
 	b = append(b, b2[1:]...)
 	return b
+}
+
+// RFC 6716 section 3.2.1: a two-byte length is first + 4*second.
+func appendFrameSize(b []byte, size int) []byte {
+	if size < 252 {
+		return append(b, byte(size))
+	}
+	first := 252 + size%4
+	return append(b, byte(first), byte((size-first)/4))
 }
