@@ -1,10 +1,11 @@
 {
   "versions": {
     "master": "1.9.15.10",
-    "dev": "1.9.15.10_dev"
+    "dev": "1.11.0.1_dev"
   },
   "upstream": {
-    "master": "b9cd0db055c01bc7163070432eec05437a6b66a9",
-    "dev": "38e30090f08bf898012b7070ebab4beb1ae2e2d8"
-  }
+    "master": "d9f8b7ab499831d312135a34bd5ed6d03cd776dc",
+    "dev": "4ab699f7b2f85fa51c55eb8a820baa128e45b86f"
+  },
+  "prerelease_from": "master"
 }

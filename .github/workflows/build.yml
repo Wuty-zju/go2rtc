@@ -85,7 +85,7 @@ jobs:
         run: |
           go build -mod=readonly -trimpath -o "$RUNNER_TEMP/go2rtc" .
           "$RUNNER_TEMP/go2rtc" -version
-          go test -race ./pkg/xiaomi/... ./internal/xiaomi ./pkg/opus ./internal/mjpeg
+          go test -race ./pkg/xiaomi/... ./internal/xiaomi ./pkg/opus ./internal/mjpeg ./internal/webrtc ./pkg/transcode
           go test -race ./pkg/core ./internal/streams -count=1
           go test -race ./pkg/rtsp ./internal/rtsp ./pkg/h264 ./pkg/h265 ./pkg/format ./pkg/keyframe -timeout 120s
           go vet -copylocks=false ./pkg/xiaomi/... ./internal/xiaomi ./internal/streams ./pkg/rtsp ./pkg/format ./pkg/keyframe

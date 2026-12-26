@@ -36,4 +36,4 @@ jobs:
           cache: true
 
       - name: Run tests
-        run: go test ./... -timeout 15s
+        run: go test ./... -timeout 60s

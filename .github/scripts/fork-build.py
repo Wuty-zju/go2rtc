@@ -37,13 +37,17 @@ def plan():
         if len(matches) != 1:
             raise SystemExit('Tag and configured distribution version differ')
         channel = matches[0]
-        if subprocess.run(['git', 'merge-base', '--is-ancestor', 'HEAD', 'origin/' + channel]).returncode:
-            raise SystemExit('Release tag is not contained in its master/dev channel')
     else:
         channel = os.environ.get('BASE_REF', '') if event == 'pull_request' else ref_name
         if channel not in versions:
             raise SystemExit('Build and publication are limited to master/dev')
-    baseline = baselines[channel]
+    # A prerelease may preview the merged master without replacing the independent dev branch.
+    branch = distribution.get('prerelease_from', 'dev') if tagged and channel == 'dev' else channel
+    if branch not in baselines:
+        raise SystemExit('Unknown prerelease source')
+    if tagged and subprocess.run(['git', 'merge-base', '--is-ancestor', 'HEAD', 'origin/' + branch]).returncode:
+        raise SystemExit('Release tag is not contained in its source branch')
+    baseline = baselines[branch]
     if not re.fullmatch(r'[0-9a-f]{40}', baseline):
         raise SystemExit('Upstream baseline must be an immutable commit SHA')
     if subprocess.run(['git', 'merge-base', '--is-ancestor', baseline, 'HEAD']).returncode:
@@ -55,7 +59,7 @@ def plan():
     source = dict(channel=channel, sha=git('rev-parse', 'HEAD'),
                   tag=('dev' if channel == 'dev' else versions[channel]) if tagged else channel,
                   version=versions[channel] if tagged else '',
-                  baseline_name=channel, baseline_sha=baseline)
+                  baseline_name=branch, baseline_sha=baseline)
     output(sources=[source], **source, publish=str(publish).lower(), release=str(release).lower())
     print(json.dumps(source, indent=2))
 

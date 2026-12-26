@@ -78,6 +78,18 @@ class PublicationPolicy(unittest.TestCase):
                 self.assertEqual(output["publish"], "true")
                 self.assertEqual(output["release"], "true")
 
+    def test_master_preview_keeps_the_dev_channel(self):
+        self.git("update-ref", "refs/remotes/origin/dev", "HEAD~1")
+        self.config["prerelease_from"] = "master"
+        self.config["upstream"]["dev"] = "0" * 40
+        self.write_config()
+        tag = dict(REF_TYPE="tag", REF_NAME="v1.9.15.1_dev")
+        out = self.plan(**tag)
+        self.assertEqual((out["baseline_name"], out["channel"], out["tag"]), ("master", "dev", "dev"))
+        self.git("update-ref", "refs/remotes/origin/master", "HEAD~1")
+        with self.assertRaises(SystemExit):
+            self.plan(**tag)
+
     def test_manual_branch_publication_is_opt_in(self):
         self.assertEqual(self.plan(EVENT_NAME="workflow_dispatch")["publish"], "false")
         self.assertEqual(self.plan(EVENT_NAME="workflow_dispatch", PUBLISH_INPUT="true")["publish"], "true")
