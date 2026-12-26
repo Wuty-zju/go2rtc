@@ -30,6 +30,7 @@ type Node struct {
 
 	id       uint32
 	childs   []*Node
+	interval uint64 // changes when the last child detaches
 	parent   *Node
 	onClose  func()
 	keyframe func()
@@ -57,6 +58,9 @@ func (n *Node) RemoveChild(child *Node) {
 		if ch == child {
 			// Preserve the slice used by concurrent readers.
 			n.childs = slices.Delete(slices.Clone(n.childs), i, i+1)
+			if len(n.childs) == 0 {
+				n.interval++
+			}
 			break
 		}
 	}
@@ -109,6 +113,7 @@ func MoveNode(dst, src *Node) {
 	src.mu.Lock()
 	childs := src.childs
 	src.childs = nil
+	src.interval++
 	src.mu.Unlock()
 
 	dst.mu.Lock()

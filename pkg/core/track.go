@@ -27,17 +27,43 @@ func NewReceiver(media *Media, codec *Codec) *Receiver {
 		Media: media,
 	}
 	r.Input = func(packet *Packet) {
-		r.mu.Lock()
-		r.Bytes += len(packet.Payload)
-		r.Packets++
-		childs := r.childs
-		r.mu.Unlock()
-
-		for _, child := range childs {
-			child.Input(packet)
-		}
+		r.writeRTP(packet, 0)
 	}
 	return r
+}
+
+// Subscription identifies an uninterrupted interval with at least one subscriber.
+// An idle receiver returns zero. Overlapping subscribers share the same interval.
+func (r *Receiver) Subscription() uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.childs) == 0 {
+		return 0
+	}
+	return r.interval + 1
+}
+
+// WriteRTPIfCurrent drops an in-flight packet if the last subscriber left
+// before taking the fan-out snapshot.
+func (r *Receiver) WriteRTPIfCurrent(packet *Packet, interval uint64) bool {
+	return interval != 0 && r.writeRTP(packet, interval)
+}
+
+func (r *Receiver) writeRTP(packet *Packet, interval uint64) bool {
+	r.mu.Lock()
+	if interval != 0 && r.interval+1 != interval {
+		r.mu.Unlock()
+		return false
+	}
+	r.Bytes += len(packet.Payload)
+	r.Packets++
+	childs := r.childs
+	r.mu.Unlock()
+
+	for _, child := range childs {
+		child.Input(packet)
+	}
+	return true
 }
 
 // Deprecated: should be removed
