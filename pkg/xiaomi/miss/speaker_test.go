@@ -18,6 +18,7 @@ import (
 type speakerWire struct {
 	Conn
 	packets      [][]byte
+	sequence     uint32
 	starts       int
 	stops        int
 	fail         bool
@@ -44,7 +45,7 @@ func (w *speakerWire) WriteCommand(_ uint32, data []byte) error {
 	}
 	return nil
 }
-func (w *speakerWire) WritePacket(_, data []byte) error {
+func (w *speakerWire) WritePacket(header, data []byte) error {
 	if w.writeStarted != nil {
 		close(w.writeStarted)
 		<-w.closed
@@ -54,6 +55,7 @@ func (w *speakerWire) WritePacket(_, data []byte) error {
 	if w.fail {
 		return errors.New("speaker write failed")
 	}
+	w.sequence = binary.LittleEndian.Uint32(header[8:])
 	w.packets = append(w.packets, bytes.Clone(data))
 	return nil
 }
@@ -355,6 +357,9 @@ func TestViewOpusPacing(t *testing.T) {
 			p := &core.Packet{Payload: []byte{1}}
 			p.Version, p.Timestamp = 2, ts
 			v.Senders[0].Handler(p)
+			if wire.sequence != uint32(i) {
+				t.Fatalf("MISS sequence %d, want %d", wire.sequence, i)
+			}
 			want := time.Duration(20+ts/48) * time.Millisecond
 			if got := time.Since(start); got != want || len(wire.packets) != i+1 {
 				t.Fatalf("packet %d at %v, want %v", i, got, want)
