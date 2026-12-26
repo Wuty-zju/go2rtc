@@ -145,6 +145,7 @@ type speaker struct {
 	last  time.Time
 
 	due time.Time
+	lag time.Duration
 	ts  uint32
 }
 
@@ -195,15 +196,15 @@ func (v *view) StopUnusedTracks() {
 	}
 }
 
-// Anchor Opus to its 48 kHz RTP clock. After a late packet, catch up at
-// most twice as fast without shifting the deadline for subsequent packets.
+// Track the 48 kHz RTP clock separately from delay introduced by a read stall.
 func (sp *speaker) deadline(pkt *core.Packet) time.Time {
 	step := time.Duration(pkt.Timestamp-sp.ts) * time.Second / 48000
 	sp.ts = pkt.Timestamp
 	sp.due = sp.due.Add(step)
 
 	const gap = 60 * time.Millisecond
-	idle := time.Since(sp.last)
+	now := time.Now()
+	idle := now.Sub(sp.last)
 	paused := idle > gap
 	// Allow a single 40 ms frame to arrive up to one frame late. A missing
 	// 20 ms packet has the same RTP step, so check the frame as well.
@@ -211,12 +212,27 @@ func (sp *speaker) deadline(pkt *core.Packet) time.Time {
 		h := opus.UnmarshalHeader(pkt.Payload)
 		paused = h.Frames != 1 || h.FrameSize != step
 	}
-	if sp.owner == nil || step > 2*gap || paused || time.Until(sp.due) > gap {
-		sp.due = time.Now().Add(20 * time.Millisecond)
-	} else if earliest := sp.last.Add(step / 2); earliest.After(sp.due) {
+	const headroom = 20 * time.Millisecond
+	if sp.owner == nil || step > 2*gap || sp.due.Add(sp.lag).Sub(now) > gap || paused && step != 20*time.Millisecond {
+		sp.due = now.Add(headroom)
+		sp.lag = 0
+		return sp.due
+	}
+
+	if paused {
+		sp.lag = max(0, now.Sub(sp.due)+headroom)
+	} else if step != 20*time.Millisecond {
+		sp.due = sp.due.Add(sp.lag)
+		sp.lag = 0
+	} else if sp.lag > 0 {
+		// Recover one frame per 60 at most. Never consume a frame before it arrives.
+		sp.lag = max(0, sp.lag-step/60, now.Sub(sp.due))
+	}
+	due := sp.due.Add(sp.lag)
+	if earliest := sp.last.Add(step / 2); earliest.After(due) {
 		return earliest
 	}
-	return sp.due
+	return due
 }
 
 func (v *view) write(s *core.Sender, codec uint32, b []byte, pkt *core.Packet) {

@@ -338,6 +338,27 @@ func TestOpusLatePacket(t *testing.T) {
 	})
 }
 
+func TestSpeakerRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		sp := speaker{owner: &view{}, due: start, last: start}
+		time.Sleep(100 * time.Millisecond) // RTP continues during a read stall
+		for i := 1; i <= 350; i++ {
+			p := &core.Packet{Payload: []byte{0x78}}
+			p.Timestamp = uint32(i) * 960
+			wait := time.Until(sp.deadline(p))
+			if wait < 19*time.Millisecond || wait > 20*time.Millisecond {
+				t.Fatalf("packet %d: unexpected recovery interval %v", i, wait)
+			}
+			time.Sleep(wait)
+			sp.last = time.Now()
+		}
+		if elapsed := time.Since(start); elapsed != 7*time.Second {
+			t.Fatal("retained delay", elapsed-7*time.Second)
+		}
+	})
+}
+
 func TestViewOpusPacing(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		wire := &speakerWire{closed: make(chan struct{})}
