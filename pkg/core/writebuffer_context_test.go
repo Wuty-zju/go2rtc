@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -49,4 +50,16 @@ type signalWriter chan struct{}
 func (w signalWriter) Write(p []byte) (int, error) {
 	close(w)
 	return len(p), nil
+}
+
+// A request may end after a frame is buffered but before the HTTP writer attaches.
+func TestWriteBufferCancelledBeforeAttach(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	w := NewWriteBuffer(nil)
+	_, _ = w.Write([]byte("frame"))
+	cancel()
+	var dst bytes.Buffer
+	if _, err := w.WriteToContext(ctx, &dst); !errors.Is(err, context.Canceled) || dst.Len() != 0 {
+		t.Fatalf("cancelled writer got %d bytes, err %v", dst.Len(), err)
+	}
 }
