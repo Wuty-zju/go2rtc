@@ -1,7 +1,7 @@
 {
   "versions": {
     "master": "1.9.15.10",
-    "dev": "1.11.0.1_dev"
+    "dev": "1.11.0.2_dev"
   },
   "upstream": {
     "master": "d9f8b7ab499831d312135a34bd5ed6d03cd776dc",
