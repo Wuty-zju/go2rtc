@@ -20,7 +20,7 @@ type view struct {
 	running      bool
 	managed      bool           // once a stream owns the tracks, an empty track is idle
 	video        *core.Receiver // cached track
-	feed         *core.Receiver // source until the last video sender closes
+	interval     uint64         // active video subscription
 	pictureTimer *time.Timer
 }
 
@@ -96,40 +96,34 @@ func (v *view) Start() error {
 	}
 }
 
-// A stream can retain its video track for an audio-only consumer. Closing
-// the last sender removes the track from its feed, even if a new sender
-// attaches before StopUnusedTracks runs.
+// Audio may keep a cached video track alive between viewers. Wait for a
+// keyframe only when a new, non-overlapping group starts watching.
 func (v *view) syncVideo() {
-	// A stream may start with just an audio receiver and no cleanup call.
 	if !v.managed {
-		v.managed = slices.ContainsFunc(v.Receivers, func(r *core.Receiver) bool { return len(r.Senders()) != 0 })
+		v.managed = slices.ContainsFunc(v.Receivers, func(r *core.Receiver) bool { return r.Subscription() != 0 })
 	}
-	if v.feed != nil && v.managed && !v.video.HasParent() {
-		v.leaveVideo()
-	}
-	if !v.running || v.video == nil || v.feed != nil {
+	if !v.running || v.video == nil {
 		return
 	}
-
-	feed := v.video
+	interval := ^uint64(0) // direct input, no stream-managed senders
 	if v.managed {
-		if len(v.video.Senders()) == 0 {
-			return
-		}
-		feed = core.NewReceiver(nil, v.video.Codec)
-		v.video.WithParent(&feed.Node)
-		// The last sender may have closed just before the link was installed.
-		if len(v.video.Senders()) == 0 {
-			v.video.Close()
-			return
-		}
+		interval = v.video.Subscription()
 	}
-	v.feed = feed
+	if interval == v.interval {
+		return
+	}
+	if v.interval != 0 {
+		v.leaveVideo()
+	}
+	if interval == 0 {
+		return
+	}
+	v.interval = interval
 	v.pictureTimer = time.AfterFunc(15*time.Second, func() {
 		c := v.camera
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		if c.err == nil && v.feed == feed && v.pictureTimer != nil && (!v.managed || v.video.HasParent()) {
+		if c.err == nil && v.interval == interval && v.pictureTimer != nil && (!v.managed || v.video.Subscription() == interval) {
 			v.detach(errors.New("xiaomi: timed out waiting for lens keyframe"))
 		}
 	})
@@ -164,7 +158,7 @@ func (v *view) stopWaiting() {
 }
 
 func (v *view) leaveVideo() {
-	v.feed = nil
+	v.interval = 0
 	v.stopWaiting()
 	l := &v.camera.lenses[v.index]
 	if !l.hasPlayingVideo() {
@@ -183,13 +177,6 @@ func (v *view) stop(reason error) {
 	c := v.camera
 	c.mu.Lock()
 	v.detach(reason)
-	// Close normally walks up to the source. Stop must also detach any
-	// remaining senders not already moved by streams on reconnect.
-	if v.video != nil && len(v.video.Senders()) != 0 {
-		var rest core.Node
-		core.MoveNode(&rest, &v.video.Node)
-		rest.Close()
-	}
 	_ = v.Connection.Stop()
 	retiring := c.err != nil
 	c.mu.Unlock()

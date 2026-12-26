@@ -234,7 +234,7 @@ func (c *camera) receive(p *Packet, audioTS *uint32) {
 	index := int(p.Flags >> 24 & 1)
 	l := &c.lenses[index]
 	// Only probing and late keyframes after a timeout need video without a track.
-	if l.ready == nil && !l.retry && !slices.ContainsFunc(l.views, func(v *view) bool { return v.feed != nil }) {
+	if l.ready == nil && !l.retry && !slices.ContainsFunc(l.views, func(v *view) bool { return v.interval != 0 }) {
 		return
 	}
 	name, rt := p.rtp(audioTS)
@@ -279,10 +279,14 @@ func (c *camera) deliver(l *lens, name string, pkt *core.Packet, key bool, batch
 				v.syncVideo()
 				v.stopWaiting()
 			}
-			if v.feed == nil || v.pictureTimer != nil {
+			if v.interval == 0 || v.pictureTimer != nil {
 				continue
 			}
-			v.feed.Input(new(*pkt))
+			if !v.managed {
+				v.video.Input(new(*pkt))
+			} else if !v.video.WriteRTPIfCurrent(new(*pkt), v.interval) {
+				continue
+			}
 		} else if v.opus20 && name == core.CodecOpus {
 			for i := range batch.frames {
 				frame := batch.frame(*pkt, i)
@@ -319,7 +323,7 @@ func (p *Packet) lensCodec(avcc []byte) *core.Codec {
 
 func (l *lens) hasPlayingVideo() bool {
 	return slices.ContainsFunc(l.views, func(v *view) bool {
-		return v.feed != nil && v.pictureTimer == nil
+		return v.interval != 0 && v.pictureTimer == nil
 	})
 }
 
