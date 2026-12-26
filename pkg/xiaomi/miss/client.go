@@ -43,15 +43,17 @@ func NewClient(rawURL string) (*Client, error) {
 		return nil, err
 	}
 
-	// 1. Check if we can create shared key.
-	query := u.Query()
+	// Raw clients choose their channel and quality later in StartMedia.
+	return newClient(u, u.Query(), false)
+}
+
+func newClient(u *url.URL, query url.Values, share bool) (*Client, error) {
 	key, err := crypto.CalcSharedKey(query.Get("device_public"), query.Get("client_private"))
 	if err != nil {
 		return nil, err
 	}
 
-	model := query.Get("model")
-	if did := query.Get("did"); did != "" && query.Get("subdid") == "" && model != ModelDafang && model != ModelXiaofang {
+	if did := query.Get("did"); share && did != "" && query.Get("subdid") == "" {
 		client, err := dialSharedClient(u, query, did, key)
 		if !errors.Is(err, errMuxIncompatible) {
 			return client, err

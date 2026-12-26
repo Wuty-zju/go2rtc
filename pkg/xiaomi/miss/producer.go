@@ -20,13 +20,18 @@ type Producer struct {
 }
 
 func Dial(rawURL string) (core.Producer, error) {
-	client, err := NewClient(rawURL)
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	query := u.Query()
+	share := query.Get("model") == model082ac1 && query.Get("vendor") == "cs2"
+	client, err := newClient(u, query, share)
 	if err != nil {
 		return nil, err
 	}
 
-	if s := client.sub; s != nil && client.model == model082ac1 {
-		// A raw MISS Client reads packets directly; a Producer subscribes to tracks.
+	if s := client.sub; s != nil {
 		s.mux.mu.Lock()
 		if s.mux.lenses == nil {
 			s.mux.lenses = &dualLens{}
@@ -34,8 +39,6 @@ func Dial(rawURL string) (core.Producer, error) {
 		s.video = &lensPlayback{}
 		s.mux.mu.Unlock()
 	}
-	u, _ := url.Parse(rawURL)
-	query := u.Query()
 
 	err = client.StartMedia(query.Get("channel"), query.Get("subtype"), query.Get("audio"))
 	if err != nil {
