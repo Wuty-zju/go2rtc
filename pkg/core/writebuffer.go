@@ -8,13 +8,17 @@ import (
 	"sync"
 )
 
-// WriteBuffer buffers frames until Reset attaches the destination.
-// WriteTo waits for the first write error, cancellation or Close.
+// WriteBuffer by defaul Write(s) to bytes.Buffer.
+// But after WriteTo to new io.Writer - calls Reset.
+// Reset will flush current buffer data to new writer and starts to Write to new io.Writer
+// WriteTo will be locked until Write fails or Close will be called.
 type WriteBuffer struct {
 	io.Writer
-	mu     sync.Mutex
 	err    error
-	waiter Waiter
+	mu     sync.Mutex
+	wg     sync.WaitGroup
+	state  byte
+	closed bool
 }
 
 func NewWriteBuffer(wr io.Writer) *WriteBuffer {
@@ -29,7 +33,8 @@ func (w *WriteBuffer) Write(p []byte) (n int, err error) {
 	if w.err != nil {
 		err = w.err
 	} else if n, err = w.Writer.Write(p); err != nil {
-		w.finish(err)
+		w.err = err
+		w.done()
 	} else if f, ok := w.Writer.(http.Flusher); ok {
 		f.Flush()
 	}
@@ -37,39 +42,42 @@ func (w *WriteBuffer) Write(p []byte) (n int, err error) {
 	return
 }
 
-func (w *WriteBuffer) WriteTo(wr io.Writer) (int64, error) {
+func (w *WriteBuffer) WriteTo(wr io.Writer) (n int64, err error) {
 	w.Reset(wr)
-	return 0, w.waiter.Wait()
+	w.wg.Wait()
+	return 0, w.err // TODO: fix counter
 }
 
 // WriteToContext also releases a reader waiting for its first frame on cancel.
 func (w *WriteBuffer) WriteToContext(ctx context.Context, wr io.Writer) (int64, error) {
-	cancel := func() {
+	w.Reset(wr)
+	stop := context.AfterFunc(ctx, func() {
 		w.mu.Lock()
-		w.finish(ctx.Err())
+		if w.err == nil {
+			w.err = ctx.Err()
+			w.done()
+		}
 		w.mu.Unlock()
-	}
-	if ctx.Err() != nil {
-		cancel()
-	} else {
-		stop := context.AfterFunc(ctx, cancel)
-		defer stop()
-	}
-	return w.WriteTo(wr)
-}
-
-// Called under mu. The first error also blocks late writers after a disconnect.
-func (w *WriteBuffer) finish(err error) {
-	if w.err == nil {
-		w.err = err
-		w.waiter.Done(err)
-	}
+	})
+	defer stop()
+	w.wg.Wait()
+	w.mu.Lock()
+	err := w.err
+	w.mu.Unlock()
+	return 0, err
 }
 
 func (w *WriteBuffer) Close() error {
+	// I'm not sure that's the best solution. This class needs a complete rewrite.
+	// https://github.com/AlexxIT/go2rtc/pull/2339
 	w.mu.Lock()
-	closer, _ := w.Writer.(io.Closer)
-	w.finish(io.ErrClosedPipe)
+	writer := w.Writer
+	closer, _ := writer.(io.Closer)
+	w.closed = true
+	if w.err == nil {
+		w.err = io.ErrClosedPipe
+	}
+	w.done()
 	w.mu.Unlock()
 
 	if closer != nil {
@@ -84,12 +92,34 @@ func (w *WriteBuffer) Reset(wr io.Writer) {
 	if w.err != nil {
 		return
 	}
+	w.add()
 	if buf, ok := w.Writer.(*bytes.Buffer); ok && buf.Len() != 0 {
 		if _, err := io.Copy(wr, buf); err != nil {
-			w.finish(err)
+			w.err = err
+			w.done()
 		}
 	}
 	w.Writer = wr
+}
+
+const (
+	none = iota
+	start
+	end
+)
+
+func (w *WriteBuffer) add() {
+	if w.state == none && !w.closed {
+		w.state = start
+		w.wg.Add(1)
+	}
+}
+
+func (w *WriteBuffer) done() {
+	if w.state == start {
+		w.state = end
+		w.wg.Done()
+	}
 }
 
 // OnceBuffer will catch only first message
