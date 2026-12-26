@@ -152,7 +152,7 @@ func RTPDepay(codec *core.Codec, handler core.HandlerFunc) core.HandlerFunc {
 				if hasDON && len(data) > 0 {
 					if len(data) < 1+2+h265NaluHeaderSize {
 						buf = buf[:0]
-							return
+						return
 					}
 					data = data[1:] // DOND of the next aggregation unit
 				}
