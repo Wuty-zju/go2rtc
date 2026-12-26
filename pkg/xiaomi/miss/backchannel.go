@@ -166,7 +166,7 @@ func (v *view) AddTrack(m *core.Media, _ *core.Codec, track *core.Receiver) erro
 		v.Senders[0].Close()
 	}
 	s := core.NewSender(m, track.Codec)
-	if c.client.model == "xiaomi.camera.082ac1" && track.Codec.Name == core.CodecOpus {
+	if c.client.model == model082ac1 && track.Codec.Name == core.CodecOpus {
 		opus.Prefer(s, "maxplaybackrate=16000;maxaveragebitrate=16000;stereo=0;cbr=0", "40")
 		s.Handler = func(pkt *core.Packet) { v.write(s, codecOPUS, pkt.Payload, pkt) }
 	} else {

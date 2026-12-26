@@ -145,6 +145,7 @@ const (
 	ModelC200    = "chuangmi.camera.046c04"
 	ModelC300    = "chuangmi.camera.72ac1"
 	ModelC300v2  = "xiaomi.camera.c01a01"
+	model082ac1  = "xiaomi.camera.082ac1"
 	// ModelYunluP50 is a smart door with a peephole camera.
 	// It reports media timestamps in microseconds instead of milliseconds.
 	ModelYunluP50 = "yunlu.door.sd2106"
@@ -304,7 +305,7 @@ func (c *Client) WriteAudio(codecID uint32, payload []byte) error {
 	header := make([]byte, hdrSize)
 	binary.LittleEndian.PutUint32(header, n)
 	binary.LittleEndian.PutUint32(header[4:], codecID)
-	if c.model == "xiaomi.camera.082ac1" && codecID == codecOPUS {
+	if c.model == model082ac1 && codecID == codecOPUS {
 		binary.LittleEndian.PutUint32(header[8:], c.speakerSeq)
 		c.speakerSeq++
 	}

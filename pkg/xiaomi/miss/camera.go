@@ -52,7 +52,7 @@ func (d *Cameras) Dial(u *url.URL) (core.Producer, error) {
 		return nil, err
 	}
 	ch, tr := q.Get("channel"), q.Get("transport")
-	if q.Get("model") != "xiaomi.camera.082ac1" || q.Get("vendor") != "cs2" ||
+	if q.Get("model") != model082ac1 || q.Get("vendor") != "cs2" ||
 		q.Get("subdid") != "" || q.Get("did") == "" ||
 		(tr != "" && tr != "tcp" && tr != "udp") || (ch != "" && ch != "0" && ch != "2") {
 		return dial(u.Host, q)

@@ -158,7 +158,7 @@ func (p *Producer) Start() error {
 		}
 	}
 	clock := opus20Clock{timestamp: audioTS}
-	native082 := p.client.model == "xiaomi.camera.082ac1" && p.client.Protocol() == "cs2+tcp"
+	native082 := p.client.model == model082ac1 && p.client.Protocol() == "cs2+tcp"
 
 	for {
 		_ = p.client.SetDeadline(time.Now().Add(10 * time.Second))

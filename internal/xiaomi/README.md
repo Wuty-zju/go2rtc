@@ -6,10 +6,10 @@ This source allows you to view cameras from the [Xiaomi Mi Home](https://home.mi
 
 Since 2020, Xiaomi has introduced a unified protocol for cameras called `miss`. I think it means **Mi Secure Streaming**. Until this point, the camera protocols were in chaos. Almost every model had different authorization, encryption, command lists, and media packet formats.
 
-go2rtc supports two formats: `xiaomi/mess` and `xiaomi/legacy`.
+go2rtc supports two formats: `xiaomi/miss` and `xiaomi/legacy`.
 And multiple P2P protocols: `cs2+udp`, `cs2+tcp`, several versions of `tutk+udp`.
 
-Almost all cameras in the `xiaomi/mess` format and the `cs2` protocol work well.
+Almost all cameras in the `xiaomi/miss` format and the `cs2` protocol work well.
 Older `xiaomi/legacy` format cameras may have support issues.
 The `tutk` protocol is the worst thing that's ever happened to the P2P world. It works terribly.
 
@@ -56,13 +56,6 @@ streams:
   xiaomi1: xiaomi://***&subtype=sd
 ```
 
-You can use a second channel for dual cameras: `channel=2`.
-
-```yaml
-streams:
-  xiaomi1: xiaomi://***&channel=2
-```
-
 Battery cameras that connect through a hub (e.g. `mxiang.camera.mwc11` cameras with the `mxiang.camera.mwc10` hub) have no IP of their own. Use the hub's IP, DID and model, and select the camera with `subdid=<camera DID>`:
 
 ```yaml
@@ -74,16 +67,22 @@ These cameras sleep most of the time; the hub wakes them on request, so the firs
 
 ## Two-way audio
 
-MISS cameras start the speaker on actual non-empty audio, rather than when a
-backchannel track is attached. After one second without accepted audio, the
-speaker is stopped while video and microphone streaming continue. The next
-input starts it again. Concurrent inputs are not mixed.
+MISS starts the speaker when it receives audio and releases it after one
+second of inactivity. Both lenses share the speaker. One can talk at a
+time while video and microphone streaming continue.
 
-## Shared dual camera
+For the native WebRTC page, the shared 082ac1 speaker requests mono Opus
+with a 16 kHz playback limit, a 16 kb/s average bitrate limit and 40 ms
+packets. The browser chooses the actual encoding. RTSP bridges negotiate
+their own audio settings.
 
-The two lenses of a cloud-configured `xiaomi.camera.082ac1` can share a MISS
-TCP connection. Configure both with their usual Xiaomi URLs. Select the
-second lens with `channel=2`.
+## Dual cameras
+
+Use the usual Xiaomi URL and add `channel=2` for the second lens.
+On a cloud-authorized `xiaomi.camera.082ac1`, either lens can start first.
+Both share one CS2 connection, over TCP or UDP, when the camera, audio
+settings and transport match. You can omit `transport` on both URLs to
+use the negotiated protocol.
 
 ```yaml
 streams:
@@ -94,8 +93,7 @@ streams:
 When migrating from the fork's named `reuse` option, copy any inherited audio,
 quality, transport and packet-time settings to the second URL and remove
 `reuse`. Replace a previous `channel=all` stream with the two URLs above.
-Each lens can select its own packet time. Automatic transport uses the shared
-path when the camera negotiates CS2/TCP.
+Each lens can select its own packet time.
 
 ## Native Opus packet time
 
@@ -111,7 +109,7 @@ The RTP clock remains 48000Hz. This does not change the encoded bitrate, repair
 device clock drift, convert Opus to AAC, or guarantee HomeKit compatibility.
 The default path and speaker input are unchanged. Disabled audio, non-Opus and
 single 40/60ms coded frames are unsupported. Incompatible initial audio fails
-the probe; malformed packets during playback are dropped with a gap estimated
+the probe. Malformed packets during playback are dropped with a gap estimated
 from the last valid packet duration, without reconnecting the device.
 
 When ordered source sequence numbers show a missing packet, the missing interval

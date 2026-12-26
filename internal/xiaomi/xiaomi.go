@@ -37,10 +37,11 @@ func Init() {
 			return nil, err
 		}
 
-		if err = miss.ValidatePtime(u.Query()); err != nil {
+		q := u.Query()
+		if err = miss.ValidatePtime(q); err != nil {
 			return nil, err
 		}
-		if u.Query().Has("ptime") && xiaomi.IsLegacy(u.Query().Get("model")) {
+		if q.Has("ptime") && xiaomi.IsLegacy(q.Get("model")) {
 			return nil, errors.New("xiaomi: ptime requires a MISS camera")
 		}
 
